@@ -1,0 +1,420 @@
+--- a/ggml/src/ggml-cuda/bf16.cu
++++ b/ggml/src/ggml-cuda/bf16.cu
+@@ -3,6 +3,10 @@
+ #include "ggml-lprof.h"
+ 
+ bool ggml_cuda_bf16_supported(const ggml_tensor * mm) {
++    // Keep BF16 projections on the generic CUDA path on Turing.
++    if (ggml_cuda_info().devices[ggml_cuda_get_device()].cc < GGML_CUDA_CC_AMPERE) {
++        return false;
++    }
+     const ggml_tensor * w = mm->src[0];
+     const ggml_tensor * x = mm->src[1];
+     return (ggml_draftopt() & 512) && mm->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_BF16 && ggml_is_contiguous(w) && ggml_is_matrix(w) && w->ne[0] % 64 == 0 && w->ne[1] % 16 == 0 &&
+--- a/ggml/src/ggml-cuda/bf16.cuh
++++ b/ggml/src/ggml-cuda/bf16.cuh
+@@ -45,8 +45,12 @@
+ }
+ 
+ static __device__ __forceinline__ void bf16_mma(float (&c)[4], const int a0, const int a1, const int a2, const int a3, const int b0, const int b1) {
++#if __CUDA_ARCH__ == 750
++    asm volatile("trap;"); // Unreachable: ggml_cuda_bf16_supported rejects this device.
++#else
+     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++#endif
+ }
+ 
+ // Block: nt tiles of 16 rows, the nw warps split the columns. w: [nu*64, n_rows], dst: [n_rows, ncol]
+--- a/ggml/src/ggml-cuda/dflash2-attn.cu
++++ b/ggml/src/ggml-cuda/dflash2-attn.cu
+@@ -2,7 +2,7 @@
+ // Both matmuls then use the same 32 cells in shared memory, loaded one step ahead. A second kernel adds up the parts.
+ 
+ #include "common-launch.cuh"
+-#include "cp-async.cuh"
++#include "glimmer-copy.cuh"
+ #include "dflash2.cuh"
+ #include "u4-kernels.cuh"
+ #include "u4.cuh"
+@@ -25,8 +25,16 @@
+ };
+ 
+ static __device__ __forceinline__ void da_mma(float * c, const uint32_t * a, const uint32_t * b) {
++#if __CUDA_ARCH__ == 750
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
++            : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[2*i]), "r"(a[2*i+1]), "r"(b[i]));
++    }
++#else
+     asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+         : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++#endif
+ }
+ 
+ static __device__ __forceinline__ uint32_t da_pack(const float x, const float y) {
+@@ -65,15 +73,15 @@
+     for (int i = 0; i < DA_C*DA_D/8/128; ++i) {
+         const int c = i*8 + tid/16; // 16 threads copy the 256 bytes of a row
+         const int o = tid%16*8;
+-        cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(&t->k[c][o]), k + c*a.k1 + o*2);
+-        cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(&t->v[c][o]), v + c*a.v1 + o*2);
++        glimmer_copy16(glimmer_smem(&t->k[c][o]), k + c*a.k1 + o*2);
++        glimmer_copy16(glimmer_smem(&t->v[c][o]), v + c*a.v1 + o*2);
+     }
+ #pragma unroll
+     for (int i = tid; i < DA_T*DA_C/8; i += 128) {
+         const int r = i/(DA_C/8);
+         if (r < a.n_tokens) {
+             const int o = i%(DA_C/8)*8;
+-            cp_async_cg_16<0>(ggml_cuda_cvta_generic_to_shared(&t->mask[r][o/2]), a.mask + r*a.m1 + ((int64_t) step*DA_C + o)*2);
++            glimmer_copy16(glimmer_smem(&t->mask[r][o/2]), a.mask + r*a.m1 + ((int64_t) step*DA_C + o)*2);
+         }
+     }
+ }
+@@ -113,7 +121,7 @@
+ 
+     for (int step = step0; step < step1; ++step) {
+         const da_tile * t = &tiles[(step - step0)%2];
+-        cp_async_wait_all();
++        glimmer_copy_wait();
+         __syncthreads();
+         if (step + 1 < step1) {
+             da_load(&tiles[(step + 1 - step0)%2], a, h, step + 1);
+@@ -127,7 +135,7 @@
+             for (int j = 0; j < DA_C/8; ++j) {
+                 uint32_t b[4];
+                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
+-                    : "r"(ggml_cuda_cvta_generic_to_shared((void *) &t->k[j*8 + lane%8][i*16 + lane/8*8])));
++                    : "r"(glimmer_smem((void *) &t->k[j*8 + lane%8][i*16 + lane/8*8])));
+                 da_mma(S[j], Q[i],     b);
+                 da_mma(S[j], Q[i + 1], b + 2);
+             }
+@@ -183,7 +191,7 @@
+             for (int i = 0; i < DA_D/8; i += 2) {
+                 uint32_t b[4];
+                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
+-                    : "r"(ggml_cuda_cvta_generic_to_shared((void *) &t->v[j*16 + lane%16][i*8 + lane/16*8])));
++                    : "r"(glimmer_smem((void *) &t->v[j*16 + lane%16][i*8 + lane/16*8])));
+                 da_mma(O[i],     P[j], b);
+                 da_mma(O[i + 1], P[j], b + 2);
+             }
+--- /dev/null
++++ b/ggml/src/ggml-cuda/glimmer-copy.cuh
+@@ -0,0 +1,22 @@
++#pragma once
++#include "cp-async.cuh"
++
++// Glimmer's copies are aligned, 16 bytes each. The callers already synchronize
++// the block before reading the tiles. Turing can use ordinary vector loads.
++static __device__ __forceinline__ unsigned glimmer_smem(void * p) {
++    return (unsigned) __cvta_generic_to_shared(p);
++}
++
++static __device__ __forceinline__ void glimmer_copy16(unsigned dst, const void * src) {
++#if __CUDA_ARCH__ >= 800
++    cp_async_cg_16<0>(dst, src);
++#else
++    *reinterpret_cast<uint4 *>(__cvta_shared_to_generic(dst)) = *static_cast<const uint4 *>(src);
++#endif
++}
++
++static __device__ __forceinline__ void glimmer_copy_wait() {
++#if __CUDA_ARCH__ >= 800
++    cp_async_wait_all();
++#endif
++}
+--- /dev/null
++++ b/ggml/src/ggml-cuda/glimmer-prefill.cuh
+@@ -0,0 +1,25 @@
++#pragma once
++
++#include <cuda_runtime.h>
++#include <cstdint>
++
++// Inverse of q4u_from_q4k. One warp restores one uniform Q4_K block.
++// This repacks integers and the two FP16 scale bit patterns without rounding.
++static __global__ void glimmer_restore_q4k(const uint8_t * src, uint32_t * dst, int nu, int blocks) {
++    const int block = blockIdx.x*8 + threadIdx.y;
++    if (block >= blocks) return;
++    const int row = block/nu;
++    const int tile = (row/16)*nu + block%nu;
++    const int r = row%16;
++    const int lane = threadIdx.x;
++    const uint32_t * q = reinterpret_cast<const uint32_t *>(src);
++    const int offset = (tile*128 + (lane/8)*32 + (r%8)*4 + lane%4)*4 + r/8 + 2*((lane/4)%2);
++    dst[block*36 + 4 + lane] = q[offset] ^ 0x88888888u;
++    if (lane == 0) {
++        const uint32_t m = src[blocks*132 + tile*16 + r];
++        const uint32_t all = 0x01010101u;
++        const uint32_t dm = q[blocks*32 + tile*16 + r];
++        reinterpret_cast<uint4 *>(dst)[block*9] =
++            make_uint4(dm, all, all*((m >> 4) << 6 | m), all*((m & 15) << 4 | 1));
++    }
++}
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -8,7 +8,7 @@
+ #include <thread>
+ 
+ #if defined(__x86_64__) || defined(_M_X64)
+-#include <immintrin.h>
++#include <emmintrin.h> // _mm_pause only. Avoid AVX-512 intrinsics in nvcc 12.4.
+ #elif defined(_M_ARM64)
+ #include <intrin.h>
+ #endif
+--- a/ggml/src/ggml-cuda/smallops-fattn.cuh
++++ b/ggml/src/ggml-cuda/smallops-fattn.cuh
+@@ -5,7 +5,7 @@
+ // A block handles W query rows on one chunk of the cache and writes partial sums, smallops_attn_combine adds them up.
+ 
+ #include "common.cuh"
+-#include "cp-async.cuh"
++#include "glimmer-copy.cuh"
+ 
+ #include <algorithm>
+ #include <cfloat>
+@@ -24,19 +24,36 @@
+ 
+ // K is used as stored (int8) against Q as 16 bit integers in two int8 planes, so KQ has no error besides the rounding of Q and the f32 sums.
+ static __device__ __forceinline__ void so_mma_s8(int * c, const uint32_t * a, const uint32_t * b) {
++#if __CUDA_ARCH__ == 750
++#pragma unroll
++    for (int i = 0; i < 4; ++i) {
++        const int j = 2*(i%2);
++        asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
++            : "+r"(c[j]), "+r"(c[j+1]) : "r"(a[i]), "r"(b[i/2]));
++    }
++#else
+     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+         : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++#endif
+ }
+ 
+ // f16 sums have twice the throughput of f32 sums here, they only span one batch
+ static __device__ __forceinline__ void so_mma_f16(uint32_t * c, const uint32_t * a, const uint32_t * b) {
++#if __CUDA_ARCH__ == 750
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
++            : "+r"(c[0]), "+r"(c[1]) : "r"(a[2*i]), "r"(a[2*i+1]), "r"(b[i]));
++    }
++#else
+     asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+         : "+r"(c[0]), "+r"(c[1]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
++#endif
+ }
+ 
+ template <bool trans>
+ static __device__ __forceinline__ void so_ldmatrix(uint32_t * b, const void * p) {
+-    const unsigned int ptr = ggml_cuda_cvta_generic_to_shared((void *) p);
++    const unsigned int ptr = glimmer_smem((void *) p);
+     if constexpr (trans) {
+         asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(ptr));
+     } else {
+@@ -144,15 +161,15 @@
+ template <int W>
+ static __device__ __forceinline__ void so_fetch(const char * src, char * raw) {
+     const int tid = threadIdx.x;
+-    const unsigned int dst0 = ggml_cuda_cvta_generic_to_shared(raw);
++    const unsigned int dst0 = glimmer_smem(raw);
+     const unsigned int dst  = dst0 + (tid/8)*SO_RAW + 16*(tid%8);
+     const char       * src1 = src  + (tid/8)*SO_ROW + 16*(tid%8);
+ #pragma unroll
+     for (int k = 0; k < SO_NB/(4*W); ++k) {
+-        cp_async_cg_16<0>(dst + k*4*W*SO_RAW, src1 + k*4*W*SO_ROW);
++        glimmer_copy16(dst + k*4*W*SO_RAW, src1 + k*4*W*SO_ROW);
+     }
+     if (tid < SO_NB) {
+-        cp_async_cg_16<0>(dst0 + tid*SO_RAW + 128, src + tid*SO_ROW + 128);
++        glimmer_copy16(dst0 + tid*SO_RAW + 128, src + tid*SO_ROW + 128);
+     }
+ }
+ 
+@@ -226,7 +243,7 @@
+     float vsum[2] = { 0.0f, 0.0f };
+ 
+     for (int kb = k_beg; kb < k_end; ++kb) {
+-        cp_async_wait_all();
++        glimmer_copy_wait();
+         __syncthreads();
+         so_unpack_rows<W>(raw_K, raw_V, off, tile);
+         __syncthreads();
+--- a/ggml/src/ggml-cuda/u4-kernels.cuh
++++ b/ggml/src/ggml-cuda/u4-kernels.cuh
+@@ -182,9 +182,29 @@
+     return v;
+ }
+ 
++#if __CUDA_ARCH__ == 750
++template <bool b_signed>
++static __device__ __forceinline__ void u4_mma_8x8(int * c, int a, int b) {
++    if constexpr (b_signed) {
++        asm("mma.sync.aligned.m8n8k32.row.col.s32.s4.s4.s32 {%0,%1},{%2},{%3},{%0,%1};"
++            : "+r"(c[0]), "+r"(c[1]) : "r"(a), "r"(b));
++    } else {
++        asm("mma.sync.aligned.m8n8k32.row.col.s32.s4.u4.s32 {%0,%1},{%2},{%3},{%0,%1};"
++            : "+r"(c[0]), "+r"(c[1]) : "r"(a), "r"(b));
++    }
++}
++#endif
++
+ // c += a*b, only the plane with the sign bits is signed
+ template <bool b_signed>
+ static __device__ __forceinline__ void u4_mma(int (&c)[4], const int4 & a, const int b0, const int b1) {
++#if __CUDA_ARCH__ == 750
++    // Two 8-row tiles, each with two consecutive K=32 fragments.
++    u4_mma_8x8<b_signed>(c,     a.x, b0);
++    u4_mma_8x8<b_signed>(c + 2, a.y, b0);
++    u4_mma_8x8<b_signed>(c,     a.z, b1);
++    u4_mma_8x8<b_signed>(c + 2, a.w, b1);
++#else
+     if constexpr (b_signed) {
+         asm("mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+             : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+@@ -192,6 +212,7 @@
+         asm("mma.sync.aligned.m16n8k64.row.col.s32.s4.u4.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+             : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+     }
++#endif
+ }
+ 
+ // Block: ncg column groups and nv*nt tiles of 16 rows, nt tiles per warp share the activation loads. The nw warps of a tile group split the units.
+--- a/ggml/src/ggml-cuda/u4.cu
++++ b/ggml/src/ggml-cuda/u4.cu
+@@ -1,4 +1,6 @@
+ #include "u4.cuh"
++#include "mm.cuh"
++#include "glimmer-prefill.cuh"
+ #include "u4-kernels.cuh"
+ 
+ #include <algorithm>
+@@ -188,9 +190,46 @@
+     mats.n++;
+ }
+ 
++// Wide prompt batches benefit from ggml's existing Q4_K matrix kernel on
++// Turing. Only restore one weight at a time. Keep decode and tree rows packed.
++static bool glimmer_wide_prompt(const ggml_tensor * mm) {
++    static const int threshold = [] {
++        const char * e = getenv("GLIMMER_PREFILL_MIN");
++        return e ? atoi(e) : 0;
++    }();
++    if (threshold <= 0 || ggml_nrows(mm->src[1]) < std::max(threshold, 65)) {
++        return false;
++    }
++    const auto * w = mm->src[0];
++    return ggml_cuda_info().devices[ggml_cuda_get_device()].cc == 750 &&
++        w->ne[0] % 256 == 0 && w->ne[1] % 16 == 0 && ggml_is_matrix(w) &&
++        ggml_nelements(w)/256 <= (1 << 22) && ggml_get_op_params_i32(mm, 2) == 0;
++}
++
++static void glimmer_wide_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    ggml_tensor w = *dst->src[0];
++    w.type = GGML_TYPE_Q4_K;
++    w.nb[0] = ggml_type_size(w.type);
++    w.nb[1] = ggml_row_size(w.type, w.ne[0]);
++    w.nb[2] = w.nb[3] = w.nb[1]*w.ne[1];
++    const int blocks = ggml_nelements(&w)/256;
++    ggml_cuda_pool_alloc<uint32_t> tmp(ctx.pool(), size_t(blocks)*36);
++    glimmer_restore_q4k<<<(blocks+7)/8, dim3(32,8), 0, ctx.stream()>>>(
++        static_cast<const uint8_t *>(w.data), tmp.get(), w.ne[0]/256, blocks);
++    CUDA_CHECK(cudaGetLastError());
++    w.data = tmp.get();
++    ggml_tensor op = *dst;
++    op.src[0] = &w;
++    ggml_cuda_op_mul_mat(ctx, &op);
++}
++
+ void ggml_cuda_u4_mul_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_u4_source * source) {
+     if (ggml_get_op_params_i32(dst, 2) != 0) {
+         return; // done by the DFlash2 lattice op, see ggml_dflash2_lattice_set_partial
++    }
++    if (!source && glimmer_wide_prompt(dst)) {
++        glimmer_wide_mat(ctx, dst);
++        return;
+     }
+     static const bool ref = getenv("GGML_CUDA_U4_REF") != nullptr; // accuracy checks, set GGML_CUDA_U4_FUSION=0 with it
+     if (ref && !source) {
+@@ -261,7 +300,7 @@
+ 
+ bool ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, const int i, ggml_cuda_u4_plan & plan) {
+     const ggml_tensor * mm = cgraph->nodes[i];
+-    if (!ggml_cuda_u4_is_mm(mm) || !u4_fusion_enabled()) {
++    if (!ggml_cuda_u4_is_mm(mm) || !u4_fusion_enabled() || glimmer_wide_prompt(mm)) {
+         return false;
+     }
+     u4_mats & mats = plan.mats;
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1623,6 +1623,18 @@
+ }
+ 
+ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps) {
++    if (!q4u_mappings.empty()) {
++        size_t blocks = 0, packed = 0;
++        for (const auto & entry : ctx_map) {
++            for (ggml_tensor * t = ggml_get_first_tensor(entry.second.get()); t; t = ggml_get_next_tensor(entry.second.get(), t)) {
++                if (t->type == GGML_TYPE_Q4_U) {
++                    ++packed;
++                    blocks += ggml_nelements(t)/256;
++                }
++            }
++        }
++        LLAMA_LOG_INFO("glimmer_q4u packed=%zu blocks=%zu saved_bytes=%zu\n", packed, blocks, blocks*11);
++    }
+     q4u_mappings.clear();
+ 
+     // note: read_lazy also requires mmap; this condition make sure it's usable even when --load-mode is not set to mmap
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -452,6 +452,10 @@
+     uint64_t n_draft_tokens      = 0;
+     uint64_t n_draft_accepted    = 0;
+     uint64_t n_draft_verif_steps = 0;
++    uint64_t n_tree_steps        = 0;
++    uint64_t n_tree_nodes        = 0;
++    uint64_t n_tree_forks        = 0;
++    uint64_t n_tree_alternates   = 0;
+ 
+     // these are absolute timestamps (in us)
+     // note: must be signed - they are subtracted before the later ones are set
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -893,6 +893,10 @@
+             SLT_INF(*this,
+                     "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
+                     draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
++            SLT_INF(*this, "glimmer_verify steps=%d trees=%llu nodes=%llu branched=%llu alternate_edges=%llu\n",
++                    n_draft_verif_steps, (unsigned long long) stats.n_tree_steps,
++                    (unsigned long long) stats.n_tree_nodes, (unsigned long long) stats.n_tree_forks,
++                    (unsigned long long) stats.n_tree_alternates);
+             SLT_TRC(*this,
+                     "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
+         }
+@@ -5455,6 +5459,24 @@
+                 if (!spec_tree.empty()) {
+                     std::vector<int32_t> path;
+                     accepted = common_sampler_sample_and_accept_tree(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[0], spec_tree, path, &slot.spec_entropy);
++                    // Children are appended in breadth-first order. Count sibling
++                    // groups and accepted non-first children without copying logits.
++                    ++slot.stats.n_tree_steps;
++                    slot.stats.n_tree_nodes += spec_tree.nodes.size();
++                    uint64_t parents = 0;
++                    uint64_t alternatives = 0;
++                    GGML_ASSERT(spec_tree.nodes.size() <= 64);
++                    for (size_t i = 1; i < spec_tree.nodes.size(); ++i) {
++                        const uint64_t bit = uint64_t(1) << spec_tree.nodes[i].parent;
++                        if (parents & bit) {
++                            alternatives |= uint64_t(1) << i;
++                        }
++                        parents |= bit;
++                    }
++                    slot.stats.n_tree_forks += alternatives != 0;
++                    for (const int32_t node : path) {
++                        slot.stats.n_tree_alternates += (alternatives >> node) & 1;
++                    }
+                     for (size_t i = 0; i < path.size(); ++i) {
+                         path[i] = spec_i_batch[path[i]];
+                     }

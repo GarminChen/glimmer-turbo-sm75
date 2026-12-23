@@ -1,0 +1,109 @@
+// Exercise the actual packed-weight, activation and matmul code on SM75.
+// The activations have exactly unit quantization scale or are all zero.
+#include "u4-kernels.cuh"
+#include "glimmer-prefill.cuh"
+#include "llama-q4u.h"
+#include <random>
+#include <cstdio>
+#include <cstdlib>
+
+#define CHECK(call) do { cudaError_t rc = (call); if (rc != cudaSuccess) { \
+    fprintf(stderr, "%s: %s\n", #call, cudaGetErrorString(rc)); exit(2); } } while (0)
+template <typename T> T * device(size_t count) {
+    T * p;
+    CHECK(cudaMalloc(&p, count*sizeof(T)));
+    return p;
+}
+template <int P, int G> int check(int cols) {
+    constexpr int M=48, U=3, K=256*U, B=M*U, maxval=(1<<(4*P-1))-1;
+    std::mt19937 rng(16575+cols);
+    std::vector<uint8_t> raw(144*B), packed(133*B);
+    std::vector<int> weights(M*K);
+    std::vector<float> x(K*cols), result(M*cols);
+    for (int i=0; i<B; ++i) {
+        auto * b=raw.data()+144*i;
+        b[1]=b[3]=0x3c; // d=dmin=1
+        int offset=rng()%16;
+        for (int j=0; j<4; ++j) { b[4+j]=1; b[8+j]=offset; b[12+j]=1+16*offset; }
+        for (int j=0; j<256; ++j) {
+            int n=rng()%16;
+            b[16+j/64*32+j%32] |= n<<(4*(j/32%2));
+            weights[i*256+j]=n-offset;
+        }
+    }
+    if (!q4u_is_uniform(raw.data(), B)) exit(3);
+    q4u_from_q4k(raw.data(),U,M/16,(uint32_t*)packed.data(),
+                 (uint32_t*)(packed.data()+128*B),packed.data()+132*B);
+    for (int i=0; i<cols*U; ++i) {
+        if (i%23==5) continue;
+        for (int j=0; j<256; ++j) x[i*256+j]=j==0 ? maxval : int(rng()%(maxval*2+1))-maxval;
+    }
+    auto * w=device<char>(packed.size());
+    auto * in=device<float>(x.size());
+    auto * out=device<float>(result.size());
+    int sets=(cols+8*G-1)/(8*G);
+    auto * act=device<u4_act<P>>(U*G*sets);
+    CHECK(cudaMemcpy(w,packed.data(),packed.size(),cudaMemcpyHostToDevice));
+    auto * tmp=device<uint32_t>(36*B);
+    glimmer_restore_q4k<<<(B+7)/8,dim3(32,8)>>>(reinterpret_cast<uint8_t *>(w),tmp,U,B);
+    CHECK(cudaGetLastError());
+    std::vector<uint8_t> restored(raw.size());
+    CHECK(cudaMemcpy(restored.data(),tmp,raw.size(),cudaMemcpyDeviceToHost));
+    if(restored!=raw) { fprintf(stderr,"Q4_K roundtrip failed\n"); exit(4); }
+    CHECK(cudaFree(tmp));
+    CHECK(cudaMemcpy(in,x.data(),x.size()*sizeof(float),cudaMemcpyHostToDevice));
+    u4_mats m={};
+    m.n=1; m.tiles[0]=M/16; m.w[0]=w; m.dst[0]=out;
+    u4_quantize<P><<<dim3(U,sets*G),dim3(32,8)>>>(in,K,nullptr,act,U,G,cols);
+    CHECK(cudaGetLastError());
+    u4_mul_mat<P,G,2,2,1,false,false,false><<<dim3(sets,(M+31)/32),dim3(32,2),2*G*4*32*sizeof(float)>>>
+        (m,act,nullptr,0.f,U,cols);
+    CHECK(cudaGetLastError());
+    CHECK(cudaMemcpy(result.data(),out,result.size()*sizeof(float),cudaMemcpyDeviceToHost));
+    int bad=0;
+    for (int col=0; col<cols; ++col) for (int row=0; row<M; ++row) {
+        int ref=0;
+        for(int j=0; j<K; ++j) ref+=weights[row*K+j]*(int)x[col*K+j];
+        if (result[col*M+row]!=ref) ++bad;
+    }
+    printf("bits=%d shape=%dx%dx%d mismatches=%d/%d\n",4*P,M,K,cols,bad,cols*M);
+    CHECK(cudaFree(w)); CHECK(cudaFree(in)); CHECK(cudaFree(out)); CHECK(cudaFree(act));
+    return bad;
+}
+// Check the full six-bit range of the shared offset, arbitrary scales
+// and both production inner dimensions separately from the integer test.
+static void check_layout(int nu) {
+    const int blocks=nu*48;
+    std::vector<uint8_t> raw(144*blocks),packed(133*blocks),result(raw.size());
+    std::mt19937 rng(19+nu);
+    for (auto & v:raw) v=rng()%256;
+    for (int i=0;i<blocks;++i) {
+        auto * b=raw.data()+144*i;
+        const unsigned m=i%64;
+        for (int j=0;j<4;++j) {
+            b[4+j]=1; b[8+j]=m|((m>>4)<<6); b[12+j]=1|((m&15)<<4);
+        }
+    }
+    if (!q4u_is_uniform(raw.data(),blocks)) exit(5);
+    q4u_from_q4k(raw.data(),nu,3,(uint32_t*)packed.data(),
+                 (uint32_t*)(packed.data()+128*blocks),packed.data()+132*blocks);
+    auto * src=device<uint8_t>(packed.size());
+    auto * dst=device<uint32_t>(blocks*36);
+    CHECK(cudaMemcpy(src,packed.data(),packed.size(),cudaMemcpyHostToDevice));
+    glimmer_restore_q4k<<<(blocks+7)/8,dim3(32,8)>>>(src,dst,nu,blocks);
+    CHECK(cudaGetLastError());
+    CHECK(cudaMemcpy(result.data(),dst,raw.size(),cudaMemcpyDeviceToHost));
+    if (result!=raw) exit(6);
+    CHECK(cudaFree(src)); CHECK(cudaFree(dst));
+    printf("K=%d: %d blocks, all 64 offsets restored\n",nu*256,blocks);
+}
+int main() {
+    cudaDeviceProp prop{};
+    CHECK(cudaGetDeviceProperties(&prop,0));
+    printf("%s SM%d%d\n",prop.name,prop.major,prop.minor);
+    int errors=check<3,1>(1)+check<3,1>(8)+check<3,2>(16)+check<3,3>(23)+check<3,4>(32)
+              +check<3,4>(65)+check<4,1>(7)+check<4,2>(15)+check<4,4>(32);
+    check_layout(26); check_layout(78);
+    puts("Q4_K roundtrip matched all bytes");
+    return errors>0;
+}

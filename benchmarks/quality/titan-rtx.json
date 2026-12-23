@@ -1,0 +1,467 @@
+{
+  "options": {
+    "stock": [
+      [
+        0,
+        "stop"
+      ]
+    ],
+    "tree": [
+      [
+        0,
+        "stop"
+      ]
+    ]
+  },
+  "paired": {
+    "C": {
+      "n": 80,
+      "stock": 80,
+      "tree": 80,
+      "lost": [],
+      "won": [],
+      "both_wrong": [],
+      "same": 80,
+      "stock_normalized": 80,
+      "tree_normalized": 80
+    },
+    "K": {
+      "n": 24,
+      "stock": 18,
+      "tree": 19,
+      "lost": [],
+      "won": [
+        "K08"
+      ],
+      "both_wrong": [
+        "K04",
+        "K11",
+        "K15",
+        "K16",
+        "K17"
+      ],
+      "same": 23,
+      "stock_normalized": 18,
+      "tree_normalized": 19
+    },
+    "H": {
+      "n": 16,
+      "stock": 15,
+      "tree": 16,
+      "lost": [],
+      "won": [
+        "H12"
+      ],
+      "both_wrong": [],
+      "same": 15,
+      "stock_normalized": 15,
+      "tree_normalized": 16
+    },
+    "code": {
+      "n": 5,
+      "stock": 5,
+      "tree": 5,
+      "lost": [],
+      "won": [],
+      "both_wrong": [],
+      "same": 2,
+      "stock_normalized": 5,
+      "stock_tests": 150,
+      "tree_normalized": 5,
+      "tree_tests": 150
+    },
+    "chain": {
+      "n": 3,
+      "stock": 3,
+      "tree": 3,
+      "lost": [],
+      "won": [],
+      "both_wrong": [],
+      "same": 3,
+      "stock_normalized": 3,
+      "tree_normalized": 3
+    },
+    "schema": {
+      "n": 4,
+      "stock": 4,
+      "tree": 4,
+      "lost": [],
+      "won": [],
+      "both_wrong": [],
+      "same": 4,
+      "stock_normalized": 4,
+      "tree_normalized": 4
+    },
+    "route": {
+      "n": 6,
+      "stock": 6,
+      "tree": 6,
+      "lost": [],
+      "won": [],
+      "both_wrong": [],
+      "same": 6,
+      "stock_normalized": 6,
+      "tree_normalized": 6
+    },
+    "card": {
+      "n": 8,
+      "stock": 7,
+      "tree": 7,
+      "lost": [],
+      "won": [],
+      "both_wrong": [
+        "card_no-company"
+      ],
+      "same": 8,
+      "stock_normalized": 7,
+      "stock_fields": {
+        "correct": 42,
+        "missing": 0,
+        "wrong": 1
+      },
+      "tree_normalized": 7,
+      "tree_fields": {
+        "correct": 42,
+        "missing": 0,
+        "wrong": 1
+      }
+    },
+    "receipt": {
+      "n": 2,
+      "stock": 1,
+      "tree": 1,
+      "lost": [],
+      "won": [],
+      "both_wrong": [
+        "receipt_free"
+      ],
+      "same": 2,
+      "stock_normalized": 1,
+      "tree_normalized": 1
+    },
+    "sample": {
+      "n": 16,
+      "stock": 16,
+      "tree": 16,
+      "lost": [],
+      "won": [],
+      "both_wrong": [],
+      "same": 10,
+      "stock_normalized": 16,
+      "tree_normalized": 16
+    },
+    "C_both": {
+      "n": 40,
+      "stock": 40,
+      "tree": 40,
+      "lost": [],
+      "won": [],
+      "both_wrong": [],
+      "stock_changes": [],
+      "tree_changes": []
+    },
+    "sample_both": {
+      "n": 8,
+      "stock": 8,
+      "tree": 8,
+      "lost": [],
+      "won": [],
+      "both_wrong": []
+    }
+  },
+  "extra": {
+    "K_except_09": {
+      "n": 23,
+      "stock": 17,
+      "tree": 18,
+      "lost": [],
+      "won": [
+        "K08"
+      ],
+      "both_wrong": [
+        "K04",
+        "K11",
+        "K15",
+        "K16",
+        "K17"
+      ],
+      "same": 22
+    }
+  },
+  "distribution": {
+    "C": {
+      "높임·지칭": {
+        "n": 16,
+        "stock": 16,
+        "tree": 16,
+        "lost": [],
+        "won": [],
+        "both_wrong": [],
+        "same": 16
+      },
+      "부정·수량": {
+        "n": 16,
+        "stock": 16,
+        "tree": 16,
+        "lost": [],
+        "won": [],
+        "both_wrong": [],
+        "same": 16
+      },
+      "시제·담화": {
+        "n": 16,
+        "stock": 16,
+        "tree": 16,
+        "lost": [],
+        "won": [],
+        "both_wrong": [],
+        "same": 16
+      },
+      "조사·초점": {
+        "n": 16,
+        "stock": 16,
+        "tree": 16,
+        "lost": [],
+        "won": [],
+        "both_wrong": [],
+        "same": 16
+      },
+      "함축·관용": {
+        "n": 16,
+        "stock": 16,
+        "tree": 16,
+        "lost": [],
+        "won": [],
+        "both_wrong": [],
+        "same": 16
+      }
+    },
+    "K": {
+      "동사·형용사 활용": {
+        "n": 8,
+        "stock": 6,
+        "tree": 7,
+        "lost": [],
+        "won": [
+          "K08"
+        ],
+        "both_wrong": [
+          "K04"
+        ],
+        "same": 7
+      },
+      "띄어쓰기": {
+        "n": 8,
+        "stock": 7,
+        "tree": 7,
+        "lost": [],
+        "won": [],
+        "both_wrong": [
+          "K17"
+        ],
+        "same": 8
+      },
+      "표기 교정": {
+        "n": 8,
+        "stock": 5,
+        "tree": 5,
+        "lost": [],
+        "won": [],
+        "both_wrong": [
+          "K11",
+          "K15",
+          "K16"
+        ],
+        "same": 8
+      }
+    },
+    "H": {
+      "생략과 수정": {
+        "n": 4,
+        "stock": 4,
+        "tree": 4,
+        "lost": [],
+        "won": [],
+        "both_wrong": [],
+        "same": 4
+      },
+      "시점 전환": {
+        "n": 4,
+        "stock": 4,
+        "tree": 4,
+        "lost": [],
+        "won": [],
+        "both_wrong": [],
+        "same": 4
+      },
+      "인용과 지칭": {
+        "n": 4,
+        "stock": 4,
+        "tree": 4,
+        "lost": [],
+        "won": [],
+        "both_wrong": [],
+        "same": 4
+      },
+      "조사와 부정 범위": {
+        "n": 4,
+        "stock": 3,
+        "tree": 4,
+        "lost": [],
+        "won": [
+          "H12"
+        ],
+        "both_wrong": [],
+        "same": 3
+      }
+    },
+    "stable": {
+      "부정·수량": {
+        "n": 8,
+        "stock": 8,
+        "tree": 8,
+        "lost": [],
+        "won": [],
+        "both_wrong": []
+      },
+      "함축·관용": {
+        "n": 8,
+        "stock": 8,
+        "tree": 8,
+        "lost": [],
+        "won": [],
+        "both_wrong": []
+      },
+      "시제·담화": {
+        "n": 8,
+        "stock": 8,
+        "tree": 8,
+        "lost": [],
+        "won": [],
+        "both_wrong": []
+      },
+      "높임·지칭": {
+        "n": 8,
+        "stock": 8,
+        "tree": 8,
+        "lost": [],
+        "won": [],
+        "both_wrong": []
+      },
+      "조사·초점": {
+        "n": 8,
+        "stock": 8,
+        "tree": 8,
+        "lost": [],
+        "won": [],
+        "both_wrong": []
+      }
+    }
+  },
+  "writing": {
+    "equal_answer": 15,
+    "stock": {
+      "mean": 5.583333333333333,
+      "full": 15,
+      "axes": [
+        1.75,
+        1.8333333333333333,
+        2
+      ],
+      "weak": [
+        "W01",
+        "W03",
+        "W04",
+        "W06",
+        "W08",
+        "W11",
+        "W14",
+        "W18",
+        "W24"
+      ]
+    },
+    "tree": {
+      "mean": 5.666666666666667,
+      "full": 17,
+      "axes": [
+        1.75,
+        1.9583333333333333,
+        1.9583333333333333
+      ],
+      "weak": [
+        "W01",
+        "W03",
+        "W04",
+        "W06",
+        "W08",
+        "W11",
+        "W18"
+      ]
+    },
+    "lost": [],
+    "won": [
+      "W14",
+      "W24"
+    ]
+  },
+  "stock": {
+    "main": {
+      "n": 162,
+      "requests": 167,
+      "wall": 440.53459977248684,
+      "tokens": 31066,
+      "capped": [],
+      "empty": [],
+      "markup": []
+    },
+    "sample": {
+      "n": 16,
+      "requests": 16,
+      "wall": 39.93110061599873,
+      "tokens": 2647,
+      "capped": [],
+      "empty": [],
+      "markup": []
+    },
+    "vision": {
+      "n": 10,
+      "requests": 10,
+      "wall": 38.91892549418844,
+      "tokens": 2174,
+      "capped": [],
+      "empty": [],
+      "markup": []
+    },
+    "additional_js_passes": 500
+  },
+  "tree": {
+    "main": {
+      "n": 162,
+      "requests": 167,
+      "wall": 244.7140534724742,
+      "tokens": 30816,
+      "capped": [],
+      "empty": [],
+      "markup": []
+    },
+    "sample": {
+      "n": 16,
+      "requests": 16,
+      "wall": 20.9276016948279,
+      "tokens": 2832,
+      "capped": [],
+      "empty": [],
+      "markup": []
+    },
+    "vision": {
+      "n": 10,
+      "requests": 10,
+      "wall": 32.340516183525324,
+      "tokens": 2173,
+      "capped": [],
+      "empty": [],
+      "markup": []
+    },
+    "additional_js_passes": 500
+  }
+}

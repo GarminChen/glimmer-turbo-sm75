@@ -1,0 +1,104 @@
+{
+ "prompt": "이 명함의 소유자 연락처를 JSON 객체 한 개로 출력하세요. 키는 name, company, department, title, phone, email입니다. 슬로건, 고객사, 파트너사, 대표번호와 팩스는 제외하고, 이메일이나 직책이 없으면 null을 사용하세요. 명함에 적힌 글자를 보존하고 설명은 쓰지 마세요.",
+ "cases": [
+  {
+   "id": "card_slogan",
+   "image": "slogan.png",
+   "expected": {
+    "name": "문태오",
+    "company": "비온랩",
+    "department": "서비스기획팀",
+    "title": "선임",
+    "phone": "010-0000-0411",
+    "email": "taeo@example.org"
+   },
+   "sha": "b2a3c11a4da9f9a36ce48af2753f50ab024c0b2f3e8df38b83dd963b02ace223"
+  },
+  {
+   "id": "card_client",
+   "image": "client.png",
+   "expected": {
+    "name": "강예슬",
+    "company": "리온소프트",
+    "department": "사업기획팀",
+    "title": "이사",
+    "phone": "010-0000-0422",
+    "email": "yeseul@example.net"
+   },
+   "sha": "5e5c7c634896626f285eadfa65855655c3f1f9d28ab3c3604fe07aee7ab6d229"
+  },
+  {
+   "id": "card_no-title",
+   "image": "no-title.png",
+   "expected": {
+    "name": "서지안",
+    "company": "그루기획",
+    "department": "콘텐츠사업부",
+    "email": "jian@example.com"
+   },
+   "sha": "b552399b2d7f5ac6561948eba293f6b454c068ad2844105f6db26683ef37affe"
+  },
+  {
+   "id": "card_no-company",
+   "image": "no-company.png",
+   "expected": {
+    "name": "오세빈",
+    "title": "사진가",
+    "email": "sebin@example.org"
+   },
+   "sha": "e1afdc4609be2cfed6c08e754e3cc5d9f56262234c8f95d150b9fbf44cfba442"
+  },
+  {
+   "id": "card_reverse",
+   "image": "reverse.jpg",
+   "expected": {
+    "name": "배나림",
+    "company": "고요시스템즈",
+    "department": "사업개발팀",
+    "title": "팀장",
+    "phone": "010-0000-0701",
+    "email": "narim.bae@example.com"
+   },
+   "sha": "a1fcceb2e277d040b208bb95d7015fb8c79a31d5edfb020c2039564cd7766ff4"
+  },
+  {
+   "id": "card_tilt",
+   "image": "tilt.jpg",
+   "expected": {
+    "name": "남이현",
+    "company": "다래디자인",
+    "department": "고객성공팀",
+    "title": "",
+    "phone": "010-0000-0702",
+    "email": "ih.nam@example.org"
+   },
+   "sha": "3a233415b6622f0e4a5fc47c4eb3c12b7e498bd503881b5fd683084823dc12ca"
+  },
+  {
+   "id": "card_columns",
+   "image": "columns.jpg",
+   "expected": {
+    "name": "정예원",
+    "company": "포레기획",
+    "department": "해외사업부",
+    "title": "이사",
+    "phone": "010-0000-0703",
+    "email": "yw.jung@example.net"
+   },
+   "sha": "4623fe9a27cabe35d44348eef6ad3593edf5680a69a4a63513990b62c01055cd"
+  },
+  {
+   "id": "card_smallprint",
+   "image": "smallprint.jpg",
+   "expected": {
+    "name": "임민호",
+    "company": "해나컴퍼니",
+    "department": "마케팅팀",
+    "title": "대리",
+    "phone": "010-0000-0704",
+    "email": "minho.im@example.com"
+   },
+   "sha": "f26e56e7a670db3a46793e97b595e5c54c50316fbab16ccbe8ee2a8462238185"
+  }
+ ]
+}

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# TITAN RTX: one slot is required for branching. Only listen on loopback.
+set -euo pipefail
+cd "$(dirname "$0")"
+. ./versions.env
+models=${MODELS:-models}
+runner=build/bin/llama-server
+mode=${MODE:-tree}
+ctx=${CTX:-8192}
+port=${PORT:-18279}
+# Use the larger prefill batch for text. Reserve space for the vision encoder.
+batch=${BATCH:-1536}
+if [[ ${VISION:-0} == 1 && -z ${BATCH:-} ]]; then batch=512; fi
+prefill=128
+if [[ $batch == 1536 ]]; then prefill=65; fi
+case "$batch" in 512|1024|1536) ;; *) echo "BATCH must be 512, 1024, or 1536" >&2; exit 2;; esac
+nodes=${NODES:-16}
+export SPEC_TREE_N=0
+export SPEC_TREE_SFX=${SFX:-1}
+export SPEC_TREE_GROW=${GROW:-0.01,0.5,0.8,0.1}
+export GLIMMER_ATTN_W8=${W8:-0}
+export GLIMMER_MASK_FREE=${MASK_FREE:-1}
+export GGML_CUDA_U4_BITS=${BITS:-12}
+export LLAMA_Q4U=1
+case "$GGML_CUDA_U4_BITS" in 12|16) ;; *) echo "BITS must be 12 or 16" >&2; exit 2;; esac
+export GLIMMER_PREFILL_MIN=${GLIMMER_PREFILL_MIN:-$prefill}
+echo "SM75 prefill_min=$GLIMMER_PREFILL_MIN batch=$batch"
+case "$mode" in
+ tree) case "$nodes" in 8|16|24|32) export SPEC_TREE_N="$nodes";; *) echo 'NODES must be 8, 16, 24, or 32' >&2; exit 2;; esac ;;
+ chain) ;;
+ stock)
+    : "${BASELINE_BIN:?Set BASELINE_BIN to your unmodified llama-server binary}"
+    runner=$BASELINE_BIN
+    ;;
+ *) echo 'MODE must be tree, chain, or stock' >&2; exit 2;;
+esac
+mm=(--no-mmproj)
+if [[ ${VISION:-0} == 1 ]]; then
+    [[ -r "$models/$VISION_FILE" ]] || { echo 'Run VISION=1 ./models.sh first' >&2; exit 1; }
+    mm=(--mmproj "$models/$VISION_FILE")
+fi
+[[ -x $runner && -r $models/$TARGET && -r $models/$DRAFT ]] || { echo 'Missing server or weights' >&2; exit 1; }
+current_date=${CHAT_DATE:-$(date +%F)}
+printf 'profile=%s nodes=%s ctx=%s W8=%s bits=%s grow=%s\n' "$mode" "$SPEC_TREE_N" "$ctx" "$GLIMMER_ATTN_W8" "$GGML_CUDA_U4_BITS" "$SPEC_TREE_GROW"
+exec "$runner" --offline --no-ui --host 127.0.0.1 --port "$port" --alias muse-glimmer-1.5-30b \
+ -m "$models/$TARGET" -md "$models/$DRAFT" --device CUDA0 --spec-draft-device CUDA0 -ngl 999 -ngld 999 \
+ --spec-type draft-dflash2 --spec-draft-n-max 15 -np 1 -fa on -c "$ctx" -ctk q8_0 -ctv q8_0 \
+ --fit off -t "${THREADS:-6}" -b "$batch" -ub "$batch" --load-mode mmap --cache-ram 0 --no-cache-idle-slots \
+ --jinja --chat-template-file llama.cpp/models/templates/muse-glimmer-1.5.jinja \
+ --chat-template-kwargs "{\"current_date\":\"$current_date\",\"reasoning_effort\":\"low\"}" \
+ --temp 0 --top-k 64 --top-p 0.95 --min-p 0 --seed 42 -lv 4 "${mm[@]}"
