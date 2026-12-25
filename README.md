@@ -4,22 +4,21 @@
 
 Run **Muse Glimmer 1.5 30B INT4 with DFlash2 on a single NVIDIA TITAN RTX**. This is an unofficial Linux port of [glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo) for Turing (SM 7.5). It builds a local OpenAI-compatible llama.cpp server.
 
-**Experimental v0.1.0.** Tested on one 24 GiB TITAN RTX at 8,192 tokens, one request at a time. Other Turing GPUs, Windows, concurrent serving and long contexts are unverified. The measured server used about 16.7 GiB of VRAM after warm-up. An 11 GiB RTX 2080 Ti cannot hold this configuration entirely on its GPU.
+**v0.2.0 · Experimental.** This release speeds up prompt processing on a 24 GiB TITAN RTX. It supports a single slot and defaults to an 8,192-token context. Tests also covered a 262,144-token allocation with actual inputs up to 32,676 tokens. Other Turing cards, Windows and concurrent serving remain untested.
 
-## What changed on this machine
+## Prompt processing on TITAN RTX
 
-| 16 fixed tasks, low reasoning, temperature 0 | Reference | SM75 default |
+| 226 scored tasks · 231 requests | v0.1.0 | v0.2.0 |
 |---|---:|---:|
-| Median decode throughput per request | 103.6 tok/s | **230.2 tok/s** |
-| Total prompt processing | 25.92 s | 26.92 s |
-| Total generation | 25.74 s | 11.44 s |
-| Total client wall time | 51.82 s | **38.44 s** |
-| Strict passes | 15/16 | 15/16 |
-| Maximum observed server VRAM after a request | 16,988 MiB | 17,066 MiB |
+| Pooled prefill | 576.8 tok/s | **1,616.4 tok/s** |
+| Time reading 83,080 input tokens | 144.03 s | **51.40 s** |
+| Pooled decode | 196.3 tok/s | 192.8 tok/s |
+| Total client time | 358.01 s | **266.60 s** |
+| Strict passes | 213/226 | 215/226 |
 
-The reference is the llama-server shipped in Ollama 0.40.25-rc0 (22089e2be), run separately with the same weights, DFlash2 chain, template, 8K context and Q8 KV. The **2.22× median decode** gain includes the runtime, kernels, draft tree and batch settings. Wall time fell **25.8%**. With the port and batch size held fixed at 512, switching from a chain to a 16-node tree reduced total time from 43.61 to 42.63 seconds.
+On one GPU, the new path processed input **2.80× faster** and reduced total client time by **25.5%**. Both runs used the same INT4 weights, DFlash2 tree, 1,536-token batch, Q8 KV, 256K context allocation, temperature 0 and low effort. The server was warm and reused zero prompt tokens. The measurement includes changes to both CUDA kernels and checkpoint handling.
 
-All 16 final answers and parsed calls matched, including the same SQL error. A separate 188-task check found no additional failed automatic checks in the port. Some outputs differed, including generated code. Each configuration was measured once. These small workloads cannot establish equivalence or predict throughput on another machine. [Per-task results and limitations](benchmarks/README.md)
+The new default uses 8-bit activations for eligible prefill operations. Decode remains at 12 bits. Four previously missed tasks passed and two previous passes failed. The runs produced identical final answers and tool calls on 218 of 226 tasks. These are single runs on a small workload. [Results, changed cases and replay instructions](benchmarks/prefill/README.md) · [Earlier v0.1.0 decode comparison](benchmarks/README.md)
 
 ## Build
 
@@ -28,7 +27,7 @@ Tested on Ubuntu 26.04, Ryzen 5 5600, 32 GB RAM, driver 580.196.07, CUDA Toolkit
 Review [Meta's model card, license and usage policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) before downloading. The installer fetches pinned source revisions, builds the server and tests, then downloads and verifies the 15.69 GB target and 1.88 GB draft model. Allow at least 22 GB of free storage. No root privileges or Ollama installation are required.
 
 ```bash
-git clone https://github.com/munggae-dev/glimmer-turbo-sm75.git
+git clone --branch v0.2.0 --depth 1 https://github.com/munggae-dev/glimmer-turbo-sm75.git
 cd glimmer-turbo-sm75
 ./install.sh
 ./run.sh
@@ -52,6 +51,10 @@ curl -sS http://127.0.0.1:18279/v1/chat/completions \
 - `./install.sh --prepare-only` fetches and patches source. `--build-only` also compiles. `--models-only` fetches or verifies weights. The scripts preserve existing files on checksum failures. Use a fresh checkout when changing patch versions.
 - Optional vision support needs Meta's matching 1.66 GB projector. Run `VISION=1 ./models.sh` and then `VISION=1 ./run.sh`. Only synthetic images have been checked.
 
+### Upgrading and switching modes
+
+Build v0.2.0 in a fresh directory. The installer checks the patch digest and preserves older source trees. Reuse the previous weights with `MODELS=/absolute/path/to/models OFFLINE=1 ./install.sh`, then pass the same `MODELS` to the launcher. To run the earlier prefill and checkpoint logic with the new binary, start it with `GLIMMER_PREFILL_MODE=legacy ./run.sh`.
+
 ### Runtime knobs
 
 | Variable | Default | Purpose |
@@ -59,8 +62,9 @@ curl -sS http://127.0.0.1:18279/v1/chat/completions \
 | MODE | tree | Use chain for linear DFlash2 verification |
 | NODES | 16 | Maximum verification nodes including the root. Options are 8, 16, 24 and 32 |
 | BATCH | 1536 | Logical and physical batch. Use 512 to reduce scratch space. Vision defaults to 512 |
-| GLIMMER_PREFILL_MIN | 65 | Restore Q4_K for wide batches. Defaults to 128 for batch 512 or 1024. Set 0 to disable |
-| BITS | 12 | Activation precision in packed matmuls. Also accepts 16 |
+| GLIMMER_PREFILL_MODE | 8 | Text prefill activation bits. Choose `8`, `12`, `mixed` (8 for FFN up and gate, 12 elsewhere), or `legacy` (Q4_K reconstruction). Vision and stock use legacy settings |
+| GLIMMER_PREFILL_MIN | 65 | Switch to wide prefill at this many rows, minimum 65. Defaults to 128 for batch 512 or 1024. Zero disables the wide path |
+| BITS | 12 | Packed decode and narrow matmuls. Also accepts 16 |
 | CTX / PORT | 8192 / 18279 | Context size and loopback port |
 
 ## Verify
@@ -73,7 +77,7 @@ python3 tests/smoke.py
 python3 tests/check_results.py
 ```
 
-The smoke test checks multi-turn recall, full layer offload, packed weights and actual branching. The last command checks the published measurement tables without a GPU. See [benchmark instructions](benchmarks/README.md) to run the workloads yourself.
+The smoke test checks multi-turn recall, cache reuse, fresh prompt evaluation, full layer offload, packed weights and actual branching. The last command checks the published measurement tables without a GPU. See [benchmark instructions](benchmarks/README.md) to run the workloads yourself.
 
 ## Credits and license
 

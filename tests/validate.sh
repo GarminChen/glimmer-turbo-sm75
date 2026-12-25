@@ -7,6 +7,11 @@ ulimit -c 0
 out=${1:-logs/checks}
 mkdir -p "$out"
 ./build/test-int4 > "$out/int4.log" 2>&1
+[[ $(grep -c '^prefill .*mismatches=0/' "$out/int4.log") == 6 ]] || {
+    echo 'Missing tiled prefill checks. Rebuild the port and its tests.' >&2
+    exit 1
+}
+grep '^prefill ' "$out/int4.log"
 for flag in 0 15; do
     SMALLOPS=$flag ./build/bin/test-smallops 2560 1 1 1000 1 8 16 32 > "$out/ops-$flag.log" 2>&1
     [[ $(grep -c 'attention .*rms error' "$out/ops-$flag.log") == 4 ]] || { echo "Missing GPU attention checks" >&2; exit 1; }

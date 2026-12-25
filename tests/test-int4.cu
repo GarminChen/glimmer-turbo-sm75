@@ -2,6 +2,7 @@
 // The activations have exactly unit quantization scale or are all zero.
 #include "u4-kernels.cuh"
 #include "glimmer-prefill.cuh"
+#include "glimmer-tiled.cuh"
 #include "llama-q4u.h"
 #include <random>
 #include <cstdio>
@@ -97,12 +98,90 @@ static void check_layout(int nu) {
     CHECK(cudaFree(src)); CHECK(cudaFree(dst));
     printf("K=%d: %d blocks, all 64 offsets restored\n",nu*256,blocks);
 }
+// Check actual packed Q4_U data against integer reference products.
+// Quantization is exact here: every nonzero unit has max = qmax.
+// Exercise 1 to 4 differently sized projections and a partial last tile.
+template<int P, int G>
+static int check_prefill(int cols, int count) {
+    constexpr int U=3, K=256*U, maxval=(1<<(4*P-1))-1;
+    const int groups=(cols+8*G-1)/(8*G);
+    const int stride=K+16;
+    std::mt19937 rng(12125+cols);
+    std::vector<float> x(stride*cols);
+    std::vector<int> weights[4];
+    glimmer_projections mats={};
+    uint8_t * data[4]={};
+    int rows=0;
+    for (int i=0; i<cols; ++i) {
+        for (int u=0; u<U; ++u) {
+            if ((i+u)%17==0) continue;
+            for (int j=0; j<256; ++j) {
+                x[i*stride+256*u+j]=j==0 ? maxval : int(rng()%(maxval*2+1))-maxval;
+            }
+        }
+    }
+    for (int a=0; a<count; ++a) {
+        const int m=128*(a+1), blocks=m*U;
+        std::vector<uint8_t> raw(144*blocks), packed(133*blocks);
+        weights[a].resize(m*K);
+        for (int i=0; i<blocks; ++i) {
+            uint8_t * b=raw.data()+144*i;
+            b[1]=b[3]=0x3c;
+            int z=rng()%16;
+            for (int j=0; j<4; ++j) { b[4+j]=1; b[8+j]=z; b[12+j]=1+16*z; }
+            for (int j=0; j<256; ++j) {
+                const int q=rng()%16;
+                b[16+j/64*32+j%32] |= q<<(4*(j/32%2));
+                weights[a][i*256+j]=q-z;
+            }
+        }
+        q4u_from_q4k(raw.data(),U,m/16,reinterpret_cast<uint32_t *>(packed.data()),
+            reinterpret_cast<uint32_t *>(packed.data()+128*blocks),packed.data()+132*blocks);
+        data[a]=device<uint8_t>(packed.size());
+        CHECK(cudaMemcpy(data[a],packed.data(),packed.size(),cudaMemcpyHostToDevice));
+        mats.weights[a]=reinterpret_cast<const char *>(data[a]);
+        mats.rows[a]=m;
+        mats.output[a]=device<float>(m*cols);
+        CHECK(cudaMemset(mats.output[a],0xff,m*cols*sizeof(float)));
+        rows+=m;
+    }
+    auto * in=device<float>(x.size());
+    auto * act=device<u4_act<P>>(U*G*groups);
+    CHECK(cudaMemcpy(in,x.data(),x.size()*sizeof(float),cudaMemcpyHostToDevice));
+    u4_quantize<P><<<dim3(U,groups*G),dim3(32,8)>>>(in,stride,nullptr,act,U,G,cols);
+    CHECK(cudaGetLastError());
+    glimmer_prefill_mm<P,G><<<dim3(rows/128,groups),dim3(32,G)>>>(mats,act,U,cols);
+    CHECK(cudaGetLastError());
+    int bad=0;
+    for (int a=0; a<count; ++a) {
+        const int m=mats.rows[a];
+        std::vector<float> result(m*cols);
+        CHECK(cudaMemcpy(result.data(),mats.output[a],result.size()*sizeof(float),cudaMemcpyDeviceToHost));
+        for (int col=0; col<cols; ++col) {
+            for (int row=0; row<m; ++row) {
+                int sum=0;
+                for (int j=0; j<K; ++j) sum+=weights[a][row*K+j]*int(x[col*stride+j]);
+                bad+=result[col*m+row]!=float(sum);
+            }
+        }
+        CHECK(cudaFree(data[a]));
+        CHECK(cudaFree(mats.output[a]));
+    }
+    CHECK(cudaFree(in));
+    CHECK(cudaFree(act));
+    printf("prefill bits=%d width=%d matrices=%d n=%d mismatches=%d/%d\n",4*P,G*8,count,cols,bad,rows*cols);
+    return bad;
+}
+
 int main() {
     cudaDeviceProp prop{};
     CHECK(cudaGetDeviceProperties(&prop,0));
     printf("%s SM%d%d\n",prop.name,prop.major,prop.minor);
     int errors=check<3,1>(1)+check<3,1>(8)+check<3,2>(16)+check<3,3>(23)+check<3,4>(32)
               +check<3,4>(65)+check<4,1>(7)+check<4,2>(15)+check<4,4>(32);
+    errors+=check_prefill<2,8>(157,1)+check_prefill<2,8>(311,3)
+           +check_prefill<2,16>(127,2)+check_prefill<2,16>(738,4)
+           +check_prefill<3,8>(65,1)+check_prefill<3,8>(385,4);
     check_layout(26); check_layout(78);
     puts("Q4_K roundtrip matched all bytes");
     return errors>0;

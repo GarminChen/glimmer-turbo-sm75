@@ -24,7 +24,17 @@ export GGML_CUDA_U4_BITS=${BITS:-12}
 export LLAMA_Q4U=1
 case "$GGML_CUDA_U4_BITS" in 12|16) ;; *) echo "BITS must be 12 or 16" >&2; exit 2;; esac
 export GLIMMER_PREFILL_MIN=${GLIMMER_PREFILL_MIN:-$prefill}
-echo "SM75 prefill_min=$GLIMMER_PREFILL_MIN batch=$batch"
+# Only opt the SM75 text engine into the tiled prompt path.
+prompt_mode=${GLIMMER_PREFILL_MODE:-8}
+if [[ $mode == stock || ${VISION:-0} == 1 || $GLIMMER_PREFILL_MIN == 0 ]]; then
+    prompt_mode=legacy
+fi
+case "$prompt_mode" in
+    8|12|mixed|legacy) ;;
+    *) echo "GLIMMER_PREFILL_MODE must be 8, 12, mixed or legacy" >&2; exit 2 ;;
+esac
+export GLIMMER_PREFILL_MODE="$prompt_mode"
+echo "SM75 prefill_mode=$prompt_mode prefill_min=$GLIMMER_PREFILL_MIN batch=$batch"
 case "$mode" in
  tree) case "$nodes" in 8|16|24|32) export SPEC_TREE_N="$nodes";; *) echo 'NODES must be 8, 16, 24, or 32' >&2; exit 2;; esac ;;
  chain) ;;
@@ -34,6 +44,14 @@ case "$mode" in
     ;;
  *) echo 'MODE must be tree, chain, or stock' >&2; exit 2;;
 esac
+# A v0.1.0 binary ignores the new mode variable and would report misleading timings.
+if [[ $mode != stock && -f llama.cpp/.sm75-port ]]; then
+    digest=$(cat upstream.sha256 patches/sm75.patch | sha256sum | cut -d' ' -f1)
+    if [[ $(cat llama.cpp/.sm75-port) != "$digest" ]]; then
+        echo 'Patch version mismatch. Build in a fresh directory as described in README.md.' >&2
+        exit 1
+    fi
+fi
 mm=(--no-mmproj)
 if [[ ${VISION:-0} == 1 ]]; then
     [[ -r "$models/$VISION_FILE" ]] || { echo 'Run VISION=1 ./models.sh first' >&2; exit 1; }

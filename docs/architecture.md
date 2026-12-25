@@ -18,9 +18,13 @@ The two optimized attention paths use aligned 16-byte synchronous copies on SM75
 
 The upstream loader checks that all sub-block scales and offsets allow packing. Eligible Q4_K blocks go from 144 bytes to 133 bytes in Q4_U layout, while the original GGUF files remain unchanged. The target and draft together used 113,533,056 packed blocks, saving about 1,191 MiB in weight buffers. Other buffers affect total VRAM.
 
-On the first port, 16 fixed requests took 84.18 seconds, including 72.49 seconds of prompt processing. The packed matmul was expensive at large batch sizes. The SM75 prefill path reconstructs the Q4_K integer and scale fields of one matrix in GPU scratch space for wide operations. It then calls the normal GGML CUDA matmul. Narrow operations, including tree verification, retain the packed layout. Reconstructing the same weight bytes does not guarantee identical logits because activation handling and accumulation can differ.
+In v0.1.0, wide operations restored Q4_K integers and scales in GPU scratch space for each matrix. v0.2.0 reads the packed Q4_U fragments directly on SM75. Each block covers 128 output rows and 64 or 128 prompt tokens. The kernel loads the next 256-element group while processing the current one. It splits quantized activations into signed high and unsigned lower nibble planes, then uses FP32 accumulation across groups. Adjacent projections with one input can share its conversion. The scheduler limits this to four matrices and checks for overlapping outputs.
 
-The default uses a 1,536-row batch and switches at 65 rows. Set `BATCH=512 GLIMMER_PREFILL_MIN=128` to limit scratch space. `GLIMMER_PREFILL_MIN=0` disables reconstruction.
+The launcher selects `GLIMMER_PREFILL_MODE=8` for text. `12` uses three planes throughout the tiled path. `mixed` uses two planes for the 6,656-to-19,968 FFN expansion matrices and three on other eligible matrices. These options change activation rounding and can affect answers. Ineligible wide matrices still use Q4_K reconstruction. Narrow operations and tree verification retain the original packed kernels with `BITS=12` by default.
+
+The default 1,536-row batch switches at 65 rows. Smaller supported batches default to 128. With `GLIMMER_PREFILL_MODE=legacy`, the wide path always reconstructs Q4_K. Setting `GLIMMER_PREFILL_MIN=0` turns off the wide path entirely. Vision uses the legacy policy.
+
+For the new modes, the server skips context snapshots when a request disables prompt caching. For a cacheable prompt fitting one microbatch and the sliding window, it keeps the end checkpoint and omits the extra split at the user boundary. Longer cacheable conversations retain the existing policy. The [paired benchmark](../benchmarks/prefill/README.md) measures both the kernel and the server changes.
 
 ## Runtime evidence
 
@@ -33,5 +37,7 @@ The server records three useful signals. No token contents are needed to count b
 ## Validation scope
 
 The [INT4 test](../tests/test-int4.cu) compares 9,552 outputs from nine shapes at 12- and 16-bit activation precisions with CPU integer dot products. It uses inputs with unit scale. It also checks exact Q4_K byte reconstruction for 1,248 and 3,744 synthetic blocks at inner dimensions 6,656 and 19,968, including all 64 offsets.
+
+Six additional tests check 1,753,472 tiled prefill outputs against CPU integer dot products for 8- and 12-bit activations. The inputs include one through four projections, padded row strides, zero groups and partial final tiles. Exact integer fixtures do not measure model quality on real text.
 
 The upstream test programs compare small attention kernels, random model tree verification, a 10,000-trial sampling experiment on a tiny model and a short run with real weights. The original real-model run found zero top-token differences at 138 accepted and 120 random path positions across 16 rounds. This checks a single prompt. Numerical errors, peak memory, large contexts and sampling quality require separate interpretation. See the [benchmark notes](../benchmarks/README.md).

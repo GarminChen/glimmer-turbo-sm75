@@ -153,6 +153,184 @@
 +            make_uint4(dm, all, all*((m >> 4) << 6 | m), all*((m & 15) << 4 | 1));
 +    }
 +}
+--- /dev/null
++++ b/ggml/src/ggml-cuda/glimmer-tiled.cuh
+@@ -0,0 +1,175 @@
++#pragma once
++
++#include "u4-kernels.cuh"
++
++// Q4_U holds 16-row tiles of INT4 fragments. Up to four independent
++// projections can share one quantization of the same input matrix.
++struct glimmer_projections {
++    const char * weights[4];
++    float      * output[4];
++    int          rows[4];
++};
++
++// P nibble planes per activation. G groups of eight tokens per block.
++// Four warps along the output rows, each computing a 32 x 32 tile.
++// Maximum shared memory is 48 KiB for P=2, G=16.
++template<int P, int G>
++static __global__ void __launch_bounds__(32*G, 1) glimmer_prefill_mm(
++        glimmer_projections mats, const u4_act<P> * __restrict__ act, int nu, int n) {
++    static_assert((P == 2 && (G == 8 || G == 16)) || (P == 3 && G == 8));
++    __shared__ int4 sa[8][4][32];
++    __shared__ int4 sb[G][P][2][32];
++
++    // Visit up to four adjacent token tiles before advancing along rows.
++    const int linear = blockIdx.x + gridDim.x*blockIdx.y;
++    const int span   = min(4u, gridDim.y);
++    const int first  = linear/(span*gridDim.x)*span;
++    const int height = min(span, int(gridDim.y) - first);
++    const int local  = linear - first*gridDim.x;
++    int bx = local/height;
++    const int by = first + local%height;
++
++    const char * w = mats.weights[0];
++    float * dst    = mats.output[0];
++    int m          = mats.rows[0];
++#pragma unroll
++    for (int i = 1; i < 4; ++i) {
++        if (bx >= m/128) {
++            bx -= m/128;
++            w   = mats.weights[i];
++            dst = mats.output[i];
++            m   = mats.rows[i];
++        }
++    }
++
++    const int lane = threadIdx.x, wid = threadIdx.y;
++    const int y = wid%4, x = wid/4;
++    const int blocks = m*nu, start = bx*8*nu;
++    const int4  * qa = reinterpret_cast<const int4 *>(w);
++    const half2 * dm = reinterpret_cast<const half2 *>(w + blocks*128);
++    const uint8_t * mm = reinterpret_cast<const uint8_t *>(w + blocks*132);
++    act += by*G*nu;
++
++    // The 16-warp version splits each weight fragment between two warps.
++    constexpr int loads = 32/G;
++    const int part = (wid/8)*loads;
++    int4 a[loads], b[P][2];
++    auto load = [&](int u) {
++#pragma unroll
++        for (int j = 0; j < loads; ++j) {
++            a[j] = qa[(start + (wid%8)*nu + u)*128 + (part + j)*32 + lane];
++        }
++#pragma unroll
++        for (int p = 0; p < P; ++p) {
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                b[p][i] = act[u*G + wid].q[p][i][lane];
++            }
++        }
++    };
++
++    float accum[2][4][4] = {};
++    load(0);
++#pragma unroll 1
++    for (int u = 0; u < nu; ++u) {
++        half2 d[4];
++        unsigned int off[4];
++        float4 scale[4];
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            const int idx = (start + (2*y + r/2)*nu + u)*16 + lane/4 + (r%2)*8;
++            d[r] = dm[idx];
++            off[r] = mm[idx];
++        }
++#pragma unroll
++        for (int c = 0; c < 4; ++c) {
++            scale[c] = act[u*G + x*4 + c].s[lane%4];
++        }
++
++        __syncthreads();
++#pragma unroll
++        for (int j = 0; j < loads; ++j) {
++            sa[wid%8][part + j][lane] = a[j];
++        }
++#pragma unroll
++        for (int p = 0; p < P; ++p) {
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                sb[wid][p][i][lane] = b[p][i];
++            }
++        }
++        __syncthreads();
++
++        // Bring in the next 256-element group while consuming this one.
++        load(min(u + 1, nu - 1));
++        int dot[2][4][4] = {};
++#pragma unroll
++        for (int p = P - 1; p >= 0; --p) {
++            if (p < P - 1) {
++#pragma unroll
++                for (int r = 0; r < 2; ++r) {
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) {
++#pragma unroll
++                        for (int i = 0; i < 4; ++i) {
++                            dot[r][c][i] = int(unsigned(dot[r][c][i]) << 4);
++                        }
++                    }
++                }
++            }
++#pragma unroll
++            for (int j = 0; j < 4; ++j) {
++#pragma unroll
++                for (int r = 0; r < 2; ++r) {
++                    const int4 aw = sa[2*y + r][j][lane];
++#pragma unroll
++                    for (int c = 0; c < 4; ++c) {
++                        const int4 bw = sb[4*x + c][p][j/2][lane];
++                        const int lo = j%2 ? bw.z : bw.x;
++                        const int hi = j%2 ? bw.w : bw.y;
++                        if (p == P - 1) {
++                            u4_mma<true>(dot[r][c], aw, lo, hi);
++                        } else {
++                            u4_mma<false>(dot[r][c], aw, lo, hi);
++                        }
++                    }
++                }
++            }
++        }
++
++        // Stored q is centered on 8. Apply the Q4_K affine correction
++        // using the activation sum, retaining FP32 across groups.
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            const float s = __low2float(d[r]);
++            const float zero = 8*s - __high2float(d[r])*float(off[r]);
++#pragma unroll
++            for (int c = 0; c < 4; ++c) {
++#pragma unroll
++                for (int i = 0; i < 2; ++i) {
++                    const int h = 2*(r%2) + i;
++                    const float q = float(dot[r/2][c][h]);
++                    const float ds = i ? scale[c].y : scale[c].x;
++                    const float sum = i ? scale[c].w : scale[c].z;
++                    float & v = accum[r/2][c][h];
++                    v = fmaf(s, q*ds, fmaf(zero, sum, v));
++                }
++            }
++        }
++    }
++
++#pragma unroll
++    for (int c = 0; c < 4; ++c) {
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            const int col = by*G*8 + 32*x + c*8 + (lane%4)*2 + i;
++            if (col < n) {
++#pragma unroll
++                for (int r = 0; r < 4; ++r) {
++                    const int row = bx*128 + y*32 + r*8 + lane/4;
++                    dst[col*m + row] = accum[r/2][c][2*(r%2) + i];
++                }
++            }
++        }
++    }
++}
 --- a/ggml/src/ggml-cuda/internal-ops.cu
 +++ b/ggml/src/ggml-cuda/internal-ops.cu
 @@ -8,7 +8,7 @@
@@ -283,14 +461,16 @@
  // Block: ncg column groups and nv*nt tiles of 16 rows, nt tiles per warp share the activation loads. The nw warps of a tile group split the units.
 --- a/ggml/src/ggml-cuda/u4.cu
 +++ b/ggml/src/ggml-cuda/u4.cu
-@@ -1,4 +1,6 @@
+@@ -1,4 +1,8 @@
  #include "u4.cuh"
 +#include "mm.cuh"
 +#include "glimmer-prefill.cuh"
++#include "glimmer-tiled.cuh"
++#include <cstring>
  #include "u4-kernels.cuh"
  
  #include <algorithm>
-@@ -188,9 +190,46 @@
+@@ -188,9 +192,112 @@
      mats.n++;
  }
  
@@ -308,6 +488,66 @@
 +    return ggml_cuda_info().devices[ggml_cuda_get_device()].cc == 750 &&
 +        w->ne[0] % 256 == 0 && w->ne[1] % 16 == 0 && ggml_is_matrix(w) &&
 +        ggml_nelements(w)/256 <= (1 << 22) && ggml_get_op_params_i32(mm, 2) == 0;
++}
++
++// Keep tree verification, small prompts and uncommon shapes on the old path.
++// Use the actual group count to select the SM75 activation layout.
++static int glimmer_prompt_planes(const ggml_tensor * mm) {
++    static const int mode = [] {
++        const char * value = getenv("GLIMMER_PREFILL_MODE");
++        if (value && !strcmp(value, "8"))     return 2;
++        if (value && !strcmp(value, "12"))    return 3;
++        if (value && !strcmp(value, "mixed")) return -1;
++        return 0;
++    }();
++    if (!mode || !ggml_cuda_u4_supported(mm) || !glimmer_wide_prompt(mm)) {
++        return 0;
++    }
++    const ggml_tensor * w = mm->src[0];
++    const int64_t n = ggml_nrows(mm->src[1]);
++    if (w->ne[1]%128 || w->ne[0]/256 > 65535 || ggml_nelements(w) > 150000000 ||
++            n > 65536 || w->ne[1]*n > INT32_MAX) {
++        return 0;
++    }
++    // Glimmer 30B feed-forward expansion (up and gate), not down or attention.
++    if (mode == -1) {
++        return w->ne[0] == 6656 && w->ne[1] == 19968 ? 2 : 3;
++    }
++    return mode;
++}
++
++template<int P, int G>
++static void glimmer_prompt_batch(ggml_backend_cuda_context & ctx, const ggml_tensor * x,
++                                 const glimmer_projections & mats, int rows) {
++    const int nu = x->ne[0]/256, n = ggml_nrows(x);
++    const int groups = (n + G*8 - 1)/(G*8);
++    ggml_cuda_pool_alloc<u4_act<P>> act(ctx.pool(), size_t(groups)*nu*G);
++    u4_quantize<P><<<dim3(nu, groups*G), dim3(32, 8), 0, ctx.stream()>>>(
++        static_cast<const float *>(x->data), x->nb[1]/sizeof(float), nullptr, act.get(), nu, G, n);
++    CUDA_CHECK(cudaGetLastError());
++    glimmer_prefill_mm<P, G><<<dim3(rows/128, groups), dim3(32, G), 0, ctx.stream()>>>(
++        mats, act.get(), nu, n);
++    CUDA_CHECK(cudaGetLastError());
++}
++
++static void glimmer_prompt_run(ggml_backend_cuda_context & ctx, const ggml_tensor ** ops, int count, int planes) {
++    glimmer_projections mats = {};
++    int rows = 0;
++    for (int j = 0; j < count; ++j) {
++        mats.weights[j] = static_cast<const char *>(ops[j]->src[0]->data);
++        mats.output[j] = static_cast<float *>(ops[j]->data);
++        mats.rows[j] = ops[j]->src[0]->ne[1];
++        rows += mats.rows[j];
++    }
++    const ggml_tensor * x = ops[0]->src[1];
++    const int tail = ggml_nrows(x)%128;
++    if (planes == 3) {
++        glimmer_prompt_batch<3, 8>(ctx, x, mats, rows);
++    } else if (tail > 0 && tail <= 64) {
++        glimmer_prompt_batch<2, 8>(ctx, x, mats, rows);
++    } else {
++        glimmer_prompt_batch<2, 16>(ctx, x, mats, rows);
++    }
 +}
 +
 +static void glimmer_wide_mat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -332,12 +572,18 @@
          return; // done by the DFlash2 lattice op, see ggml_dflash2_lattice_set_partial
 +    }
 +    if (!source && glimmer_wide_prompt(dst)) {
++        const int planes = glimmer_prompt_planes(dst);
++        if (planes) {
++            const ggml_tensor * op = dst;
++            glimmer_prompt_run(ctx, &op, 1, planes);
++            return;
++        }
 +        glimmer_wide_mat(ctx, dst);
 +        return;
      }
      static const bool ref = getenv("GGML_CUDA_U4_REF") != nullptr; // accuracy checks, set GGML_CUDA_U4_FUSION=0 with it
      if (ref && !source) {
-@@ -261,7 +300,7 @@
+@@ -261,7 +368,7 @@
  
  bool ggml_cuda_u4_make_plan(const ggml_cgraph * cgraph, const int i, ggml_cuda_u4_plan & plan) {
      const ggml_tensor * mm = cgraph->nodes[i];
@@ -346,6 +592,37 @@
          return false;
      }
      u4_mats & mats = plan.mats;
+@@ -330,6 +437,30 @@
+ }
+ 
+ int ggml_cuda_u4_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i, const ggml_cuda_u4_source * source) {
++    // Adjacent Q/K/V/gate or FFN up/gate projections share an input.
++    // Only consume consecutive nodes, writing each original result separately.
++    const ggml_tensor * first = cgraph->nodes[i];
++    if (!source && ggml_cuda_u4_is_mm(first) && u4_fusion_enabled()) {
++        const int planes = glimmer_prompt_planes(first);
++        if (planes) {
++            const ggml_tensor * ops[4] = { first };
++            int count = 1;
++            while (count < 4 && i + count < cgraph->n_nodes) {
++                const ggml_tensor * node = cgraph->nodes[i + count];
++                if (!ggml_cuda_u4_is_mm(node) || node->src[1] != first->src[1] ||
++                        glimmer_prompt_planes(node) != planes ||
++                        std::any_of(ops, ops + count, [&](const ggml_tensor * t) { return u4_overlap(t, node); })) {
++                    break;
++                }
++                ops[count++] = node;
++            }
++            if (count > 1) {
++                glimmer_prompt_run(ctx, ops, count, planes);
++                return count - 1;
++            }
++            return 0;
++        }
++    }
+     ggml_cuda_u4_plan plan;
+     if (!ggml_cuda_u4_make_plan(cgraph, i, plan) || plan.last == i || (source && plan.lora_a)) {
+         return 0;
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -1623,6 +1623,18 @@
@@ -382,7 +659,16 @@
      // note: must be signed - they are subtracted before the later ones are set
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -893,6 +893,10 @@
+@@ -28,6 +28,8 @@
+ 
+ #include <algorithm>
+ #include <cstddef>
++#include <cstdlib>
++#include <cstring>
+ #include <cinttypes>
+ #include <deque>
+ #include <exception>
+@@ -893,6 +895,10 @@
              SLT_INF(*this,
                      "draft acceptance = %0.5f (%5d accepted / %5d generated), mean len = %5.2f\n",
                      draft_ratio, n_draft_accepted, n_draft_total, mean_acc_len);
@@ -393,7 +679,35 @@
              SLT_TRC(*this,
                      "     acc per pos = (%s)\n", acceptance_rates_per_pos.c_str());
          }
-@@ -5455,6 +5459,24 @@
+@@ -4770,7 +4776,17 @@
+                         alora_disabled_id = enabled_loras[0];
+                     }
+ 
+-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
++                    // The local Glimmer launcher opts into adaptive checkpoints. A
++                    // cacheless request cannot use the snapshots it would create.
++                    static const bool glimmer_adaptive = [] {
++                        const char * mode = std::getenv("GLIMMER_PREFILL_MODE");
++                        return mode && (!std::strcmp(mode, "8") || !std::strcmp(mode, "12") || !std::strcmp(mode, "mixed"));
++                    }();
++                    const bool adaptive = glimmer_adaptive && n_swa_reuse > 0;
++                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0 && (!adaptive || slot.task->params.cache_prompt);
++                    // For a single short batch, keep the end checkpoint used by
++                    // follow-ups without splitting the input at each user message.
++                    const bool single_batch = adaptive && slot.task->n_tokens() <= std::min(n_swa_reuse, n_ubatch);
+ 
+                     // make checkpoints only for completion tasks
+                     do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
+@@ -4886,7 +4902,7 @@
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
++                        if (do_checkpoint && !single_batch && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
+@@ -5455,6 +5471,24 @@
                  if (!spec_tree.empty()) {
                      std::vector<int32_t> path;
                      accepted = common_sampler_sample_and_accept_tree(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[0], spec_tree, path, &slot.spec_entropy);

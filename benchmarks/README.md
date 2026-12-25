@@ -1,5 +1,9 @@
 # TITAN RTX measurements
 
+**v0.2.0** · [Tiled prefill, 226 paired tasks and replay instructions](prefill/README.md)
+
+## Historical v0.1.0 results
+
 One Linux host, one NVIDIA TITAN RTX (SM75, 24 GiB), Ryzen 5 5600, 32 GB RAM, driver 580.196.07. Measured on 2026-12-23. All models ran locally. Both sides used Meta's same INT4 target and DFlash2 draft weights, the same Jinja template and date, Q8_0 KV, Flash Attention, one 8K slot and low reasoning effort. Each request started with prompt caching disabled. Startup and warm-up are excluded.
 
 ## Timing
@@ -10,13 +14,13 @@ One Linux host, one NVIDIA TITAN RTX (SM75, 24 GiB), Ryzen 5 5600, 32 GB RAM, dr
 | chain | 512 | chain | 218.1 | 227.9 | 31.05 | 12.48 | 43.61 | 15,924 |
 | hybrid16 | 512 | 16 | 230.1 | 252.1 | 31.27 | 11.29 | 42.63 | 15,930 |
 | hybrid32 | 512 | 32 | 231.1 | 251.2 | 31.51 | 11.32 | 42.91 | 15,934 |
-| wide16 (default) | 1536 | 16 | 230.2 | 249.1 | 26.92 | 11.44 | **38.44** | 17,066 |
+| wide16 (v0.1.0 default) | 1536 | 16 | 230.2 | 249.1 | 26.92 | 11.44 | **38.44** | 17,066 |
 
 This table covers 16 fixed requests, four each for Korean data tasks, tool calls, retrieval and SQLite. Temperature 0, seed 42, output cap 1,024 tokens including reasoning. Each profile passed 15/16 and returned identical final answers and parsed calls. The failing SQL query included an order group with a NULL customer ID. The benchmark executes SQL on an in-memory, read-only test database with a restricted authorizer.
 
 - **stock** is the llama-server from Ollama 0.40.25-rc0 (22089e2be), launched independently. It already uses DFlash2. For the closest measure of the tree's contribution compare **chain** and **hybrid16**, which share the port, batch size and packing settings. Larger batches also change the weight restoration threshold from 128 to 65 rows.
 - Median uses the server's per-request predicted tokens per second. Pooled uses total generated tokens divided by summed decode seconds, including the first token in the count. Client wall time includes input, output and transport. VRAM is the highest server process reading immediately after a request. Load-time spikes are outside that measurement.
-- In the default run, 223 of 325 tree steps actually branched. The verifier took 99 edges to a child other than its parent's first child. Output length can differ even if the final answer matches, because reasoning counts toward generated tokens.
+- In the v0.1.0 default run, 223 of 325 tree steps actually branched. The verifier took 99 edges to a child other than its parent's first child. Output length can differ even if the final answer matches, because reasoning counts toward generated tokens.
 
 | Profile | Eight public prompts, pooled tok/s | Eight prompts, wall s | Two Korean conversations, wall s |
 |---|---:|---:|---:|
@@ -54,11 +58,14 @@ A separate set of 188 tasks per configuration compared stock and wide16. Each ra
 
 [Scores by task](quality/titan-rtx.csv) · [Quality summary](quality/titan-rtx.json). In the quality JSON, `tree` denotes the port. Ordered request digests cover the normalized request JSON, or the fixed scenario for a multi-step tool task. The tables omit machine paths, prompts from outside the fixtures, private reasoning and server logs.
 
-## Reproduce
+## Reproduce v0.1.0
+
+Use the v0.1.0 tag for the original binary or set `GLIMMER_PREFILL_MODE=legacy` on v0.2.0 to use the earlier prefill and checkpoint logic. The historical pooled decode values count the first token. The new [prefill report](prefill/README.md) excludes the first token of each request from decode throughput.
 
 Run commands from the repository root. Use Python 3.11+ with SQLite. The optional JS grader was tested on Python 3.12. In one terminal start a fresh server for each profile.
 
 ```bash
+export GLIMMER_PREFILL_MODE=legacy
 CHAT_DATE=2026-12-23 ./run.sh
 # Other profiles, one at a time, after Ctrl+C
 CHAT_DATE=2026-12-23 BATCH=512 MODE=chain ./run.sh
