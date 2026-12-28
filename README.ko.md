@@ -4,7 +4,9 @@
 
 **NVIDIA TITAN RTX 한 장에서 Muse Glimmer 1.5 30B INT4와 DFlash2를 실행**하는 Linux용 프로젝트입니다. [glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo)를 Turing 아키텍처의 SM 7.5에 맞춰 이식했습니다. OpenAI 호환 API를 제공합니다.
 
-**v0.2.0 · 실험 버전**은 TITAN RTX 24 GiB의 입력 처리 속도를 개선했습니다. 기본 문맥은 8,192토큰이고 동시 요청은 한 건입니다. 별도 시험에서는 262,144토큰을 할당하고 최대 32,676토큰을 실제로 입력했습니다. 유지보수자의 자체 검증은 Linux의 TITAN RTX 환경에 한정됩니다. 다른 Turing GPU와 Windows는 아래 커뮤니티 재현 사례를 참고하세요. 동시 요청은 아직 검증하지 않았습니다.
+**v0.3.0 · 실험 버전**은 TITAN RTX에서 긴 입력을 처리할 때 여러 질의가 KV 타일을 공유합니다. 긴 문서 중간에 체크포인트를 저장해 같은 슬롯에서 수정 전 내용을 더 많이 재사용합니다. 기본 문맥은 8,192토큰이고 슬롯은 한 개입니다.
+
+각각 131,072토큰을 입력한 코딩 세 과제의 합계가 v0.2.0 설정의 525.0초에서 **452.9초**로 줄었습니다. 합산 입력 처리량은 **1,008 → 1,226 tok/s**입니다. React 빌드 실패를 포함해 세 답안이 바이트 단위로 일치했습니다. Linux의 TITAN RTX 24 GiB 한 장에서 과제별로 한 번씩 측정했습니다. [실측 자료와 문서 수정 시험](benchmarks/long-context/README.md)
 
 ## 커뮤니티 재현 사례 (v0.2.0)
 
@@ -15,7 +17,7 @@
 
 세부 환경, 검증 한계와 후속 논의는 각 이슈를 참고하세요. 문맥 할당 크기는 그 길이의 실제 입력을 검증한 결과와 다릅니다.
 
-## TITAN RTX 입력 처리 실측
+## TITAN RTX 입력 처리 실측 (v0.2.0)
 
 | 226문항 · 231회 요청 | v0.1.0 | v0.2.0 |
 |---|---:|---:|
@@ -27,7 +29,7 @@
 
 이 GPU에서 입력 처리 속도가 **2.80배**로 올라 전체 소요 시간이 **25.5%** 줄었습니다. 두 버전 모두 같은 INT4 가중치, DFlash2 트리, 배치 1,536, Q8 KV, 문맥 256K 할당, 온도 0과 low 추론 강도를 사용했습니다. 예열을 마친 뒤 측정했고 입력 캐시 재사용은 0토큰입니다. CUDA 연산과 체크포인트 처리 변경을 함께 반영한 수치입니다.
 
-새 기본값은 지원하는 입력 연산에서 8비트 활성값을 사용하고 생성은 12비트를 유지합니다. 기존 오답 중 4개를 맞히고 기존 정답 중 2개를 틀렸습니다. 최종 본문과 도구 호출 등이 일치한 문항은 218개였습니다. 한 장의 GPU에서 각 설정을 한 번씩 시험했습니다. [바뀐 문항과 재현 절차](benchmarks/prefill/README.md) · [v0.1.0 생성 성능 비교](benchmarks/README.md)
+v0.2.0 기본값은 지원하는 입력 연산에서 8비트 활성값을 사용하고 생성은 12비트를 유지합니다. 기존 오답 중 4개를 맞히고 기존 정답 중 2개를 틀렸습니다. 최종 본문과 도구 호출 등이 일치한 문항은 218개였습니다. 한 장의 GPU에서 각 설정을 한 번씩 시험했습니다. [바뀐 문항과 재현 절차](benchmarks/prefill/README.md) · [v0.1.0 생성 성능 비교](benchmarks/README.md)
 
 ## 설치
 
@@ -36,7 +38,7 @@ Ubuntu 26.04, Ryzen 5 5600, RAM 32 GB, NVIDIA 드라이버 580.196.07, CUDA Tool
 먼저 [Meta 모델 카드와 사용 조건](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)을 확인하세요. 설치기는 고정 버전의 소스를 받아 빌드한 뒤 본체 15.69 GB와 초안 1.88 GB를 내려받아 SHA-256을 확인합니다. 여유 공간은 22 GB 이상을 권장합니다. 루트 권한과 Ollama 설치는 필요 없습니다.
 
 ```bash
-git clone --branch v0.2.0 --depth 1 https://github.com/munggae-dev/glimmer-turbo-sm75.git
+git clone --branch v0.3.0 --depth 1 https://github.com/munggae-dev/glimmer-turbo-sm75.git
 cd glimmer-turbo-sm75
 ./install.sh
 ./run.sh
@@ -60,7 +62,7 @@ curl -sS http://127.0.0.1:18279/v1/chat/completions \
 
 ### 업그레이드와 설정 전환
 
-v0.2.0은 새 디렉터리에서 빌드하세요. 설치기가 패치 해시를 확인하고 기존 소스를 보존합니다. `MODELS=/기존/모델/경로 OFFLINE=1 ./install.sh`로 가중치를 재사용하고 실행할 때도 같은 `MODELS`를 지정하세요. `GLIMMER_PREFILL_MODE=legacy ./run.sh`는 새 바이너리에서 이전 입력 연산과 체크포인트 정책을 사용합니다.
+v0.3.0은 새 디렉터리에서 빌드하세요. `MODELS=/기존/모델/경로 OFFLINE=1 ./install.sh`로 가중치를 재사용하고 실행할 때도 같은 `MODELS`를 지정하세요. `W8=0 ./run.sh`로 v0.2.0 텍스트 설정을 사용할 수 있습니다. `GLIMMER_PREFILL_MODE=legacy`는 v0.1.0 입력 처리 방식을 선택합니다. 비전, stock, legacy에서는 새 옵션이 기본으로 꺼져 있습니다.
 
 ### 실행 설정
 
@@ -69,6 +71,9 @@ v0.2.0은 새 디렉터리에서 빌드하세요. 설치기가 패치 해시를 
 | MODE | tree | chain으로 단일 경로 검증 가능 |
 | NODES | 16 | 루트 포함 최대 노드 수. 8, 16, 24, 32 중 선택 |
 | BATCH | 1536 | 논리·물리 배치. 비전 기본값은 512 |
+| W8 | 1 | 조건에 맞는 텍스트 어텐션에서 블록당 8행 허용. 0으로 두면 아래 두 설정도 별도로 지정하지 않는 한 꺼짐 |
+| GLIMMER_KV_TILE | 1 | 72 SM을 갖춘 SM75에서 큰 입력의 KV 타일 공유 |
+| GLIMMER_SWA_PERIODIC | 1 | 캐시가 허용된 16,384토큰 이상 텍스트에 슬롯 내 체크포인트 추가 |
 | GLIMMER_PREFILL_MODE | 8 | 텍스트 입력 활성값 정밀도. `8`, `12`, `mixed`(FFN up·gate 8비트, 나머지 12비트), `legacy`(Q4_K 복원). 비전과 stock은 기존 설정 사용 |
 | GLIMMER_PREFILL_MIN | 65 | 큰 입력 연산으로 전환할 행 수. 최소 65, 배치 512와 1024에서는 기본 128. 0은 큰 입력 전용 경로 비활성화 |
 | BITS | 12 | 생성과 작은 행렬 연산의 활성값 정밀도. 16도 지원 |
@@ -81,10 +86,12 @@ GPU 검증 전 서버를 종료하세요. 실모델 검증은 초안 컨텍스�
 ```bash
 ./tests/validate.sh
 python3 tests/smoke.py
+./tests/kv.sh
 python3 tests/check_results.py
+python3 tests/check_long_results.py
 ```
 
-두 번째 명령은 기본 서버를 띄워 연속 대화와 캐시 재사용, 새 입력 처리, GPU 배치, 압축 가중치, 트리 분기를 확인한 뒤 종료합니다. 마지막 명령은 GPU 없이 공개 표를 재검산합니다. [벤치마크 실행법](benchmarks/README.md)도 참고하세요.
+두 번째 명령은 기본 서버를 띄워 연속 대화와 캐시 재사용, 새 입력 처리, GPU 배치, 압축 가중치, 트리 분기를 확인한 뒤 종료합니다. KV 시험은 빈 칸, 링 버퍼와 순서가 섞인 위치에서 타일 경로를 기존 W4와 비교합니다. 마지막 두 명령은 GPU 없이 공개 표를 재검산합니다. [벤치마크 실행법](benchmarks/README.md)도 참고하세요.
 
 ## 출처와 라이선스
 

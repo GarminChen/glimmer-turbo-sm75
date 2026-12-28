@@ -344,7 +344,12 @@
  #endif
 --- a/ggml/src/ggml-cuda/smallops-fattn.cuh
 +++ b/ggml/src/ggml-cuda/smallops-fattn.cuh
-@@ -5,7 +5,7 @@
+@@ -1,11 +1,11 @@
+ #pragma once
+ 
+ // Flash attention on a q8_0 KV cache: 2 K/V heads per row of 256 values, 16 query heads per K/V head, head size 128.
+-// The cache is read as q8_0 (no separate pass to f16), one warp owns one query row with its 16 heads.
++// The persistent cache is q8_0. One warp owns one query row with its 16 heads.
  // A block handles W query rows on one chunk of the cache and writes partial sums, smallops_attn_combine adds them up.
  
  #include "common.cuh"
@@ -410,15 +415,237 @@
      }
  }
  
-@@ -226,7 +243,7 @@
+@@ -160,17 +177,85 @@
+ #pragma unroll
+     for (int t = 0; t < SO_NB/8; ++t) {
+         m[t] = *(const half2 *) (mask + kb*SO_NB + 8*t + 2*(lane%4));
++    }
++}
++
++// Decode each tile once per layer and input batch. The persistent KV cache
++// stays in q8_0 format. The head starts at byte 0 or byte 136 of each row.
++static __global__ void smallops_expand_kv(so_tile * dst, const char * k, const char * v, const int batches) {
++    __shared__ __align__(16) char raw_K[SO_NB*SO_RAW];
++    __shared__ __align__(16) char raw_V[SO_NB*SO_RAW];
++    const int head = blockIdx.y;
++    const int tile = blockIdx.x;
++    const int64_t offset = int64_t(tile)*SO_NB*SO_ROW + head*128;
++    so_fetch<8>(k + offset, raw_K);
++    so_fetch<8>(v + offset, raw_V);
++    glimmer_copy_wait();
++    __syncthreads();
++    so_unpack_rows<8>(raw_K, raw_V, head*8, dst[head*batches + tile]);
++}
++
++template <int W>
++static __device__ __forceinline__ void so_copy_kv_tile(so_tile * shared, const so_tile * data) {
++    static_assert(sizeof(so_tile) % sizeof(int4) == 0 && alignof(so_tile) >= alignof(int4));
++    constexpr int count = sizeof(so_tile)/sizeof(int4);
++    int4 * dst = reinterpret_cast<int4 *>(shared);
++    const int4 * src = reinterpret_cast<const int4 *>(data);
++#pragma unroll
++    for (int i = 0; i < count; i += 32*W) {
++        if (i + threadIdx.x < count) {
++            dst[i + threadIdx.x] = __ldg(src + i + threadIdx.x);
++        }
++    }
++}
++
++// Each warp examines 64 physical cells. Use their actual positions so that
++// SWA wraparound, empty cells and out-of-order positions remain valid.
++// 0 = entirely hidden, 1 = check individual cells, 2 = entirely visible.
++template <int W>
++static __global__ void smallops_visibility(
++        const int32_t * kv, const int32_t * qp, int swa, int rows, int batches, uint8_t * state) {
++    static_assert(SO_NB == 64);
++    const int tile = blockIdx.x*4 + threadIdx.x/32;
++    if (tile >= batches) {
++        return;
++    }
++    const int lane = threadIdx.x%32;
++    const int p0 = kv[SO_NB*tile + 2*lane];
++    const int p1 = kv[SO_NB*tile + 2*lane + 1];
++    int lo = min(p0, p1);
++    int hi = max(p0, p1);
++#pragma unroll
++    for (int delta = 16; delta; delta /= 2) {
++        lo = min(lo, __shfl_xor_sync(0xffffffffu, lo, delta));
++        hi = max(hi, __shfl_xor_sync(0xffffffffu, hi, delta));
++    }
++    const int groups = (rows + W - 1)/W;
++    for (int g = blockIdx.y*32 + lane; g < groups; g += gridDim.y*32) {
++        int qlo = qp[g*W];
++        int qhi = qlo;
++#pragma unroll
++        for (int k = 1; k < W; ++k) {
++            const int pos = qp[min(rows - 1, g*W + k)];
++            qlo = min(qlo, pos);
++            qhi = max(qhi, pos);
++        }
++        const bool hidden = hi < 0 || lo > qhi || (swa > 0 && int64_t(qlo) - hi >= swa);
++        const bool whole  = lo >= 0 && hi <= qlo && (swa <= 0 || int64_t(qhi) - lo < swa);
++        state[tile*groups + g] = hidden ? 0 : whole ? 2 : 1;
+     }
+ }
+ 
+ // MASKFREE reads cell positions kv_pos (I32, -1 for empty cells) and query positions q_pos
+ // instead of the F16 mask: keep cell c for query row i if kv_pos[c] >= 0, kv_pos[c] <= q_pos[i]
+ // and (n_swa <= 0 or q_pos[i] - kv_pos[c] < n_swa).
+-template <int W, bool MASKFREE = false>
++template <int W, bool MASKFREE = false, bool EXPANDED = false>
+ static __device__ __forceinline__ void so_attn_impl(
+         const so_query * Q, const char * K, const char * V, const half * mask, const int64_t mask_stride,
+         float * parts, float2 * meta, const int n_rows, const int n_batches, const float scale,
+-        const int32_t * kv_pos, const int32_t * q_pos, const int n_swa) {
++        const int32_t * kv_pos, const int32_t * q_pos, const int n_swa,
++        const so_tile * expanded = nullptr, const uint8_t * visibility = nullptr) {
++    static_assert(!EXPANDED || MASKFREE);
+     const int lane = threadIdx.x % 32;
+     const int head = blockIdx.z;
+     const int row  = blockIdx.y*W + threadIdx.x/32;
+@@ -191,14 +276,18 @@
+     const int k_beg = (int64_t) n_batches* blockIdx.x     /gridDim.x;
+     const int k_end = (int64_t) n_batches*(blockIdx.x + 1)/gridDim.x;
+ 
+-    K    += 128*head;
+-    V    += 128*head;
++    if constexpr (!EXPANDED) {
++        K += 128*head;
++        V += 128*head;
++    }
+     if constexpr (!MASKFREE) {
+         mask += (active ? row : 0)*mask_stride;
+     }
+ 
+-    so_fetch<W>(K + (int64_t) k_beg*SO_NB*SO_ROW, raw_K);
+-    so_fetch<W>(V + (int64_t) k_beg*SO_NB*SO_ROW, raw_V);
++    if constexpr (!EXPANDED) {
++        so_fetch<W>(K + (int64_t) k_beg*SO_NB*SO_ROW, raw_K);
++        so_fetch<W>(V + (int64_t) k_beg*SO_NB*SO_ROW, raw_V);
++    }
+ 
+     half2 m[SO_NB/8] = {};
+     if constexpr (!MASKFREE) {
+@@ -226,13 +315,25 @@
      float vsum[2] = { 0.0f, 0.0f };
  
      for (int kb = k_beg; kb < k_end; ++kb) {
 -        cp_async_wait_all();
++        int vis = 1;
++        if constexpr (EXPANDED) {
++            // All warps read the same flag. A block can skip the tile before loading it.
++            vis = __ldg(visibility + kb*gridDim.y + blockIdx.y);
++            if (vis == 0) {
++                continue;
++            }
++        }
 +        glimmer_copy_wait();
          __syncthreads();
-         so_unpack_rows<W>(raw_K, raw_V, off, tile);
+-        so_unpack_rows<W>(raw_K, raw_V, off, tile);
++        if constexpr (EXPANDED) {
++            so_copy_kv_tile<W>(&tile, expanded + head*n_batches + kb);
++        } else {
++            so_unpack_rows<W>(raw_K, raw_V, off, tile);
++        }
          __syncthreads();
+ 
+         float c[SO_NB/8][4] = {};
+-        if (kb + 1 < k_end) {
++        if (!EXPANDED && kb + 1 < k_end) {
+             so_fetch<W>(K + (int64_t) (kb + 1)*SO_NB*SO_ROW, raw_K);
+             so_fetch<W>(V + (int64_t) (kb + 1)*SO_NB*SO_ROW, raw_V);
+         }
+@@ -241,8 +342,8 @@
+         }
+ 
+         // lane l checks cells 2*l and 2*l+1, two ballots pack all 64 keep bits of the batch
+-        uint32_t keep_lo = 0, keep_hi = 0;
+-        if constexpr (MASKFREE) {
++        uint32_t keep_lo = 0xffffffffu, keep_hi = 0xffffffffu;
++        if (MASKFREE && vis != 2) {
+             const int32_t * kp = kv_pos + kb*SO_NB + 2*lane;
+             const int32_t p0 = __ldg(kp);
+             const int32_t p1 = __ldg(kp + 1);
+@@ -392,6 +493,16 @@
+         float * parts, float2 * meta, const int n_rows, const int n_batches, const float scale) {
+     ggml_cuda_pdl_sync();
+     so_attn_impl<W, true>(Q, K, V, nullptr, 0, parts, meta, n_rows, n_batches, scale, kv_pos, q_pos, n_swa);
++}
++
++template <int W>
++__launch_bounds__(32*W, 8/W)
++static __global__ void smallops_attn_expanded(
++        const so_query * Q, const so_tile * kv, const uint8_t * visibility,
++        const int32_t * kv_pos, const int32_t * q_pos, const int n_swa,
++        float * parts, float2 * meta, const int n_rows, const int n_batches, const float scale) {
++    ggml_cuda_pdl_sync();
++    so_attn_impl<W, true, true>(Q, nullptr, nullptr, nullptr, 0, parts, meta, n_rows, n_batches, scale, kv_pos, q_pos, n_swa, kv, visibility);
+ }
+ 
+ // sums the parts of head i, undoes the Hadamard rotation of V and applies the sigmoid gate: r = H(VKQ)*sigmoid(gate)
+--- a/ggml/src/ggml-cuda/smallops.cu
++++ b/ggml/src/ggml-cuda/smallops.cu
+@@ -360,15 +360,21 @@
+     const cudaStream_t stream = ctx.stream();
+     const int n_rows    = qkv.n_rows;
+     const int n_batches = K->ne[1]/SO_NB;
+-    // Long-context: 8 query rows per block halve K/V loads/unpack when the old schedule filled 160
+-    // blocks (n_chunks kept from SO_W=4; per-row arithmetic unchanged -> bit-identical). Short and
+-    // SWA regimes keep W=4 where W=8 would use only half the SMs.
+     static const bool w8_enabled = [] { const char * e = getenv("GLIMMER_ATTN_W8"); return e && atoi(e) != 0; }();
+-    const int  ref_groups = 2*((n_rows + SO_W - 1)/SO_W);
+-    const bool attn_w8 = w8_enabled && n_rows % 8 == 0 && n_batches >= 120 && ref_groups*n_batches >= 480;
+-    const int  attn_w  = attn_w8 ? 8 : SO_W;
+-    const int n_groups  = (n_rows + attn_w - 1)/attn_w;
+-    const int n_chunks  = so_attn_chunks(n_rows, n_batches);
++    static const bool kv_enabled = [] { const char * e = getenv("GLIMMER_KV_TILE"); return e && atoi(e) == 1; }();
++    // Tested on TITAN RTX. At 256K, two heads use at most 216 MiB of
++    // transient tiles. Small decode batches and tree masks keep their path.
++    const auto & device = ggml_cuda_info().devices[ctx.device];
++    const bool tiled = kv_enabled && device.cc == 750 && device.nsm == 72 && mask_free &&
++            n_rows >= 256 && n_rows <= 1536 && n_batches <= 4096;
++    // Use W4 for short expanded histories. Keep the original chunk count
++    // to preserve floating-point reduction order regardless of warp count.
++    const int ref_groups = 2*((n_rows + SO_W - 1)/SO_W);
++    const bool use_w8 = tiled ? n_batches >= 768 : (n_batches >= 120 && ref_groups*n_batches >= 480);
++    const bool attn_w8 = w8_enabled && n_rows % 8 == 0 && use_w8;
++    const int  attn_w = attn_w8 ? 8 : SO_W;
++    const int n_groups = (n_rows + attn_w - 1)/attn_w;
++    const int n_chunks = so_attn_chunks(n_rows, n_batches);
+     const int n_heads   = 2*SO_HEADS*n_rows;
+     const int n_vec     = (2*SO_HEADS + 4)*n_rows;
+ 
+@@ -387,10 +393,26 @@
+             query.ptr, (char *) qkv.k_set->data, (char *) qkv.v_set->data,
+             (const int64_t *) qkv.k_set->src[1]->data, (const int64_t *) qkv.v_set->src[1]->data, rope, qkv.eps, n_vec);
+         const ggml_cuda_kernel_launch_params params_a(dim3(n_chunks, n_groups, 2), dim3(32*attn_w, 1, 1), 0, stream);
+-        ggml_cuda_kernel_launch(attn_w8 ? smallops_attn_maskfree<8> : smallops_attn_maskfree<SO_W>, params_a,
+-            query.ptr, (const char *) K->data, (const char *) V->data,
+-            (const int32_t *) kv_pos->data, (const int32_t *) q_pos->data, ggml_get_op_params_i32(m.fa, 5),
+-            parts.ptr, meta.ptr, n_rows, n_batches, scale);
++        if (tiled) {
++            ggml_cuda_pool_alloc<so_tile> kv(ctx.pool(), 2*n_batches);
++            ggml_cuda_pool_alloc<uint8_t> visibility(ctx.pool(), n_batches*n_groups);
++            const int win = ggml_get_op_params_i32(m.fa, 5);
++            const int32_t * kp = (const int32_t *) kv_pos->data;
++            const int32_t * qp = (const int32_t *) q_pos->data;
++            const ggml_cuda_kernel_launch_params params_v(dim3((n_batches + 3)/4, std::min(4, (n_groups + 31)/32)), 128, 0, stream);
++            const ggml_cuda_kernel_launch_params params_k(dim3(n_batches, 2), 256, 0, stream);
++            ggml_cuda_kernel_launch(attn_w8 ? smallops_visibility<8> : smallops_visibility<4>, params_v,
++                    kp, qp, win, n_rows, n_batches, visibility.ptr);
++            ggml_cuda_kernel_launch(smallops_expand_kv, params_k, kv.ptr, (const char *) K->data, (const char *) V->data, n_batches);
++            ggml_cuda_kernel_launch(attn_w8 ? smallops_attn_expanded<8> : smallops_attn_expanded<4>, params_a,
++                    query.ptr, kv.ptr, visibility.ptr, kp, qp, win, parts.ptr, meta.ptr, n_rows, n_batches, scale);
++        } else {
++            ggml_cuda_kernel_launch(attn_w8 ? smallops_attn_maskfree<8> : smallops_attn_maskfree<SO_W>, params_a,
++                query.ptr, (const char *) K->data, (const char *) V->data,
++                (const int32_t *) kv_pos->data, (const int32_t *) q_pos->data, ggml_get_op_params_i32(m.fa, 5),
++                parts.ptr, meta.ptr, n_rows, n_batches, scale);
++        }
++
+         ggml_cuda_u4_plan plan;
+         if (m.gate && so_plan_weights(cgraph, m.last, m.out, plan) && plan.nu == SO_HEADS) {
+             ggml_cuda_pool_alloc<char> act(ctx.pool(), ggml_cuda_u4_act_size(plan));
 --- a/ggml/src/ggml-cuda/u4-kernels.cuh
 +++ b/ggml/src/ggml-cuda/u4-kernels.cuh
 @@ -182,9 +182,29 @@
@@ -707,7 +934,31 @@
                              const auto pos = slot.prompt.n_tokens();
                              const auto & checkpoints = slot.prompt.checkpoints;
  
-@@ -5455,6 +5471,24 @@
+@@ -4946,9 +4962,20 @@
+ 
+                         slot.init_sampler();
+                     } else {
+-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
+-                        // message or we are near the end of the prompt
+-                        if (!is_user_start && !near_prompt_end) {
++                        // A long user message can change well before its tail. Save the
++                        // SWA state before the next batch without splitting that batch.
++                        // Spread snapshots out on longer prompts to bound the added RAM.
++                        static const bool periodic = [] {
++                            const char * value = std::getenv("GLIMMER_SWA_PERIODIC");
++                            return value && !std::strcmp(value, "1");
++                        }();
++                        const int32_t length = slot.task->n_tokens();
++                        const int32_t interval = std::max<int32_t>(8192, length/9);
++                        const bool mid = periodic && do_checkpoint && adaptive && !has_mtmd &&
++                            length >= 16384 && n_tokens_start >= interval &&
++                            (slot.prompt.checkpoints.empty() ||
++                             n_tokens_start >= slot.prompt.checkpoints.back()->n_tokens + interval);
++                        if (!is_user_start && !near_prompt_end && !mid) {
+                             do_checkpoint = false;
+                         }
+                     }
+@@ -5455,6 +5482,24 @@
                  if (!spec_tree.empty()) {
                      std::vector<int32_t> path;
                      accepted = common_sampler_sample_and_accept_tree(slot.smpl.get(), slot.ctx_tgt, spec_i_batch[0], spec_tree, path, &slot.spec_entropy);

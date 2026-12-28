@@ -24,7 +24,15 @@ The launcher selects `GLIMMER_PREFILL_MODE=8` for text. `12` uses three planes t
 
 The default 1,536-row batch switches at 65 rows. Smaller supported batches default to 128. With `GLIMMER_PREFILL_MODE=legacy`, the wide path always reconstructs Q4_K. Setting `GLIMMER_PREFILL_MIN=0` turns off the wide path entirely. Vision uses the legacy policy.
 
-For the new modes, the server skips context snapshots when a request disables prompt caching. For a cacheable prompt fitting one microbatch and the sliding window, it keeps the end checkpoint and omits the extra split at the user boundary. Longer cacheable conversations retain the existing policy. The [paired benchmark](../benchmarks/prefill/README.md) measures both the kernel and the server changes.
+For the new modes, the server skips context snapshots when a request disables prompt caching. For a cacheable prompt fitting one microbatch and the sliding window, it keeps the end checkpoint and omits the extra split at the user boundary. The server still checks user boundaries and prompt tails. The [paired benchmark](../benchmarks/prefill/README.md) measures both the kernel and the server changes.
+
+## Long text in v0.3.0
+
+W8 allows a block to share a KV load across eight query rows. It does not change the number of bits per weight or the reduction partitioning. The launcher enables it for text, with the existing width conditions for tree verification. The shared tile path is restricted to SM 7.5 with 72 SMs, position-based masking, 256–1,536 query rows and up to 4,096 tiles. It selects W8 at 768 tiles or more if the row count is divisible by eight. Other devices can still use the upstream W8 path.
+
+For each eligible prompt batch, each layer expands the two KV heads once into temporary tiles. At 64 cells per tile and 27,648 bytes per expanded tile, scratch for the two heads reaches 108 MiB at 128K and 216 MiB at 256K, plus visibility flags. Persistent KV stays in Q8_0. A warp reduces actual cell positions and compares the extrema with each query group. Negative positions mark gaps. Fully hidden tiles skip the load in the attention loop. Mixed tiles still use per-cell masking. This handles wrapped windows without assuming physical order matches token order.
+
+For cacheable text with at least 16,384 tokens, the server also considers snapshots on existing batch boundaries, separated by at least the larger of 8,192 tokens and one ninth of the request length. Existing spacing and checkpoint limits still apply. This spends host memory on sliding-window state within the current slot. The separate RAM prompt cache stays disabled. Changing the document early, switching prompts or unloading the model can lose most reuse. See the [edit measurements](../benchmarks/long-context/README.md).
 
 ## Runtime evidence
 

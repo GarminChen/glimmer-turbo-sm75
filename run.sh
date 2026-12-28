@@ -18,7 +18,6 @@ nodes=${NODES:-16}
 export SPEC_TREE_N=0
 export SPEC_TREE_SFX=${SFX:-1}
 export SPEC_TREE_GROW=${GROW:-0.01,0.5,0.8,0.1}
-export GLIMMER_ATTN_W8=${W8:-0}
 export GLIMMER_MASK_FREE=${MASK_FREE:-1}
 export GGML_CUDA_U4_BITS=${BITS:-12}
 export LLAMA_Q4U=1
@@ -34,6 +33,15 @@ case "$prompt_mode" in
     *) echo "GLIMMER_PREFILL_MODE must be 8, 12, mixed or legacy" >&2; exit 2 ;;
 esac
 export GLIMMER_PREFILL_MODE="$prompt_mode"
+# Keep vision, stock and legacy defaults unchanged. W8=0 restores the previous
+# text schedule. Optional controls allow individual A/B tests.
+text_opt=1
+if [[ $prompt_mode == legacy ]]; then text_opt=0; fi
+export GLIMMER_ATTN_W8=${W8:-$text_opt}
+if [[ $GLIMMER_ATTN_W8 == 0 ]]; then text_opt=0; fi
+export GLIMMER_KV_TILE=${GLIMMER_KV_TILE:-$text_opt}
+export GLIMMER_SWA_PERIODIC=${GLIMMER_SWA_PERIODIC:-$text_opt}
+echo "SM75 kv_tile=$GLIMMER_KV_TILE swa_periodic=$GLIMMER_SWA_PERIODIC"
 echo "SM75 prefill_mode=$prompt_mode prefill_min=$GLIMMER_PREFILL_MIN batch=$batch"
 case "$mode" in
  tree) case "$nodes" in 8|16|24|32) export SPEC_TREE_N="$nodes";; *) echo 'NODES must be 8, 16, 24, or 32' >&2; exit 2;; esac ;;

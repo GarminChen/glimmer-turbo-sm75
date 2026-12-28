@@ -4,7 +4,9 @@
 
 Run **Muse Glimmer 1.5 30B INT4 with DFlash2 on a single NVIDIA TITAN RTX**. This is an unofficial Linux port of [glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo) for Turing (SM 7.5). It builds a local OpenAI-compatible llama.cpp server.
 
-**v0.2.0 · Experimental.** This release speeds up prompt processing on a 24 GiB TITAN RTX. It supports a single slot and defaults to an 8,192-token context. Tests also covered a 262,144-token allocation with actual inputs up to 32,676 tokens. Maintainer testing is limited to the TITAN RTX on Linux. Other Turing cards and Windows have community reports below; concurrent serving remains untested.
+**v0.3.0 · Experimental.** Long text inputs use wider attention groups and share unpacked KV tiles on TITAN RTX. Periodic checkpoints let the server reuse more of an edited document in the same slot. The default stays at 8,192 tokens and one slot.
+
+Three 131,072-token coding requests took **452.9 s combined**, down from 525.0 s with v0.2.0 settings. Pooled prefill rose from **1,008 to 1,226 tokens/s**. All three answers matched byte for byte, including a React build failure. One run per task on a Linux TITAN RTX 24 GiB. [Measurements, limitations and edit test](benchmarks/long-context/README.md)
 
 ## Community-tested configurations (v0.2.0)
 
@@ -15,7 +17,7 @@ Thanks to the contributors below for testing on additional SM 7.5 hardware. Thes
 
 See the linked issues for setups, test limits and follow-up discussion. These context sizes describe allocation, not validated usable input length.
 
-## Prompt processing on TITAN RTX
+## Prompt processing on TITAN RTX (v0.2.0)
 
 | 226 scored tasks · 231 requests | v0.1.0 | v0.2.0 |
 |---|---:|---:|
@@ -27,7 +29,7 @@ See the linked issues for setups, test limits and follow-up discussion. These co
 
 On one GPU, the new path processed input **2.80× faster** and reduced total client time by **25.5%**. Both runs used the same INT4 weights, DFlash2 tree, 1,536-token batch, Q8 KV, 256K context allocation, temperature 0 and low effort. The server was warm and reused zero prompt tokens. The measurement includes changes to both CUDA kernels and checkpoint handling.
 
-The new default uses 8-bit activations for eligible prefill operations. Decode remains at 12 bits. Four previously missed tasks passed and two previous passes failed. The runs produced identical final answers and tool calls on 218 of 226 tasks. These are single runs on a small workload. [Results, changed cases and replay instructions](benchmarks/prefill/README.md) · [Earlier v0.1.0 decode comparison](benchmarks/README.md)
+The v0.2.0 default uses 8-bit activations for eligible prefill operations. Decode remains at 12 bits. Four previously missed tasks passed and two previous passes failed. The runs produced identical final answers and tool calls on 218 of 226 tasks. These are single runs on a small workload. [Results, changed cases and replay instructions](benchmarks/prefill/README.md) · [Earlier v0.1.0 decode comparison](benchmarks/README.md)
 
 ## Build
 
@@ -36,7 +38,7 @@ Tested on Ubuntu 26.04, Ryzen 5 5600, 32 GB RAM, driver 580.196.07, CUDA Toolkit
 Review [Meta's model card, license and usage policy](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) before downloading. The installer fetches pinned source revisions, builds the server and tests, then downloads and verifies the 15.69 GB target and 1.88 GB draft model. Allow at least 22 GB of free storage. No root privileges or Ollama installation are required.
 
 ```bash
-git clone --branch v0.2.0 --depth 1 https://github.com/munggae-dev/glimmer-turbo-sm75.git
+git clone --branch v0.3.0 --depth 1 https://github.com/munggae-dev/glimmer-turbo-sm75.git
 cd glimmer-turbo-sm75
 ./install.sh
 ./run.sh
@@ -62,7 +64,7 @@ curl -sS http://127.0.0.1:18279/v1/chat/completions \
 
 ### Upgrading and switching modes
 
-Build v0.2.0 in a fresh directory. The installer checks the patch digest and preserves older source trees. Reuse the previous weights with `MODELS=/absolute/path/to/models OFFLINE=1 ./install.sh`, then pass the same `MODELS` to the launcher. To run the earlier prefill and checkpoint logic with the new binary, start it with `GLIMMER_PREFILL_MODE=legacy ./run.sh`.
+Build v0.3.0 in a fresh directory. Reuse existing weights with `MODELS=/absolute/path/to/models OFFLINE=1 ./install.sh` and set the same `MODELS` when launching. Run `W8=0 ./run.sh` for the v0.2.0 text settings. The separate `GLIMMER_PREFILL_MODE=legacy` switch selects v0.1.0 prefill behavior. Vision, stock and legacy modes keep the new defaults off.
 
 ### Runtime knobs
 
@@ -71,6 +73,9 @@ Build v0.2.0 in a fresh directory. The installer checks the patch digest and pre
 | MODE | tree | Use chain for linear DFlash2 verification |
 | NODES | 16 | Maximum verification nodes including the root. Options are 8, 16, 24 and 32 |
 | BATCH | 1536 | Logical and physical batch. Use 512 to reduce scratch space. Vision defaults to 512 |
+| W8 | 1 | Allow eight query rows per block on eligible text attention. Set to 0 to restore the v0.2.0 schedule and disable both options below unless explicitly overridden |
+| GLIMMER_KV_TILE | 1 | Reuse unpacked tiles on 72-SM SM75 GPUs for eligible prompt batches |
+| GLIMMER_SWA_PERIODIC | 1 | Add in-slot checkpoints for cacheable text prompts of at least 16,384 tokens |
 | GLIMMER_PREFILL_MODE | 8 | Text prefill activation bits. Choose `8`, `12`, `mixed` (8 for FFN up and gate, 12 elsewhere), or `legacy` (Q4_K reconstruction). Vision and stock use legacy settings |
 | GLIMMER_PREFILL_MIN | 65 | Switch to wide prefill at this many rows, minimum 65. Defaults to 128 for batch 512 or 1024. Zero disables the wide path |
 | BITS | 12 | Packed decode and narrow matmuls. Also accepts 16 |
@@ -83,10 +88,12 @@ Stop the server before the GPU tests. `REAL=0` skips the memory-intensive real-m
 ```bash
 ./tests/validate.sh
 python3 tests/smoke.py
+./tests/kv.sh
 python3 tests/check_results.py
+python3 tests/check_long_results.py
 ```
 
-The smoke test checks multi-turn recall, cache reuse, fresh prompt evaluation, full layer offload, packed weights and actual branching. The last command checks the published measurement tables without a GPU. See [benchmark instructions](benchmarks/README.md) to run the workloads yourself.
+The smoke test checks multi-turn recall, cache reuse, fresh prompt evaluation, full layer offload, packed weights and actual branching. The KV test compares expanded tiles against the W4 reference with empty, wrapped and shuffled positions. The last two commands check the published tables without a GPU. See [benchmark instructions](benchmarks/README.md) to run the workloads yourself.
 
 ## Credits and license
 

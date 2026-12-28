@@ -104,7 +104,13 @@ def main():
     mode = env.get("GLIMMER_PREFILL_MODE", "8")
     if env.get("GLIMMER_PREFILL_MIN") == "0":
         mode = "legacy"
+    w8 = env.get("W8") or ("0" if mode == "legacy" else "1")
+    enabled = "0" if mode == "legacy" or w8 == "0" else "1"
+    tiles = env.get("GLIMMER_KV_TILE") or enabled
+    periodic = env.get("GLIMMER_SWA_PERIODIC") or enabled
     for marker in (
+        f" W8={w8} ",
+        f"SM75 kv_tile={tiles} swa_periodic={periodic}",
         f"SM75 prefill_mode={mode} ",
         "offloaded 53/53 layers to GPU",
         "offloaded 6/6 layers to GPU",
