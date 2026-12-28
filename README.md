@@ -4,7 +4,16 @@
 
 Run **Muse Glimmer 1.5 30B INT4 with DFlash2 on a single NVIDIA TITAN RTX**. This is an unofficial Linux port of [glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo) for Turing (SM 7.5). It builds a local OpenAI-compatible llama.cpp server.
 
-**v0.2.0 · Experimental.** This release speeds up prompt processing on a 24 GiB TITAN RTX. It supports a single slot and defaults to an 8,192-token context. Tests also covered a 262,144-token allocation with actual inputs up to 32,676 tokens. Other Turing cards, Windows and concurrent serving remain untested.
+**v0.2.0 · Experimental.** This release speeds up prompt processing on a 24 GiB TITAN RTX. It supports a single slot and defaults to an 8,192-token context. Tests also covered a 262,144-token allocation with actual inputs up to 32,676 tokens. Maintainer testing is limited to the TITAN RTX on Linux. Other Turing cards and Windows have community reports below; concurrent serving remains untested.
+
+## Community-tested configurations (v0.2.0)
+
+Thanks to the contributors below for testing on additional SM 7.5 hardware. These are independently reported results, not maintainer-verified benchmarks or a guarantee of platform support.
+
+- **RTX 2080 Ti 22 GB, Windows 11** ([Joemxes, #1](https://github.com/munggae-dev/glimmer-turbo-sm75/issues/1)): MSVC 14.44, CUDA 13.5 and Ninja; all four patches applied, and five GPU tests passed after two small MSVC test-file fixes. The server loaded the Q4_K target and INT4-Q4_K draft with full GPU offload at 524,288 allocated tokens (20,176 MiB VRAM after loading). A 32,190-token recall prompt succeeded; the single run reported 1,463.8 tok/s prefill and 125.6 tok/s decode. A full 512K input, vision and concurrent serving were not tested. Windows tooling has not yet been merged.
+- **Tesla T40 24 GB, Ubuntu 24.04 (LXC)** ([DUdotHack, #2](https://github.com/munggae-dev/glimmer-turbo-sm75/issues/2)): CUDA 12.4.1, GCC 12.4. The contributor resolved a linker failure with a non-default CUDA install by setting both `LD_LIBRARY_PATH` and `LIBRARY_PATH` to the toolkit's `lib64` directory before rebuilding, and retained `LD_LIBRARY_PATH` at runtime. At a 65,536-token allocation, text decode averaged 207.6 tok/s across eight coding prompts; two prefill runs were about 1,500 tok/s. The contributor also reported successful single-image vision tests, including text extraction and a rendered scene. Text mode loaded at 524,288 tokens and answered a short prompt; at 786,432 tokens it loaded and passed the health check. Allocation at 1,048,576 tokens failed with out-of-memory. Full-length context filling was not tested.
+
+See the linked issues for setups, test limits and follow-up discussion. These context sizes describe allocation, not validated usable input length.
 
 ## Prompt processing on TITAN RTX
 
